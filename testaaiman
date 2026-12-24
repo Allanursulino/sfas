@@ -1,0 +1,4857 @@
+--[[
+	=====================================================================================
+	  MultiHub | Chop a Tree and Grow an Egg  (v1.9 · 2026-12-24)
+	  UI: MultiHub Library v2.2 (Nova Lib) · texts in EN / PT-BR / ES
+	=====================================================================================
+
+	HOW THE GAME WORKS (read from the dump, Dumped_Game_86473586185495)
+	  1. Chop: trees (tag "FruitTree", attrs State/Health/MaxHealth) stand in the tree zones
+	     (workspace.Lobby.TreeZones, attr Zone). Hold the axe (tag "EggGameAxe") within
+	     Trees.Reach (12) and the game sends Remotes.TreeChop(tree) every 0.35 s.
+	     Zone N is open when your Force >= Trees.recommendedForce(N) (zone 1 always).
+	  2. Fruit: a felled tree drops fruit in workspace.GroundFruits (ProximityPrompt, hold 0.5 s).
+	     You carry ONE fruit (attr CarriedFruit). The tree zones are PvP (bats knock it out of
+	     your hands); the fruit becomes a Fruit tool when you leave the zone (past the curtain).
+	  3. Egg: in your plot, hold a Fruit tool and trigger the incubator EggPrompt = feed (egg XP).
+	     Without a fruit the same prompt = "Take egg" (egg tool). Activate the egg tool inside
+	     your pen = place it. When ready: Remotes.HatchEgg(EggId) -> pet tool.
+	  4. Pets in the pen earn Cash (Wallet.Cash). Cash buys incubator / pen / training upgrades
+	     (IncubatorSign: UpgradeIncubator(slot), UpgradePen(), TrainUpgrade()).
+	     Standing on your training pad with the axe raises Force (stronger hits, new zones).
+	     Time Points (₱, playtime) buy axes (AxeShop "Buy", index).
+
+	WHAT THIS SCRIPT DOES (only requests the game's own client sends, same arguments)
+	  Farm       Auto Chop (walks to a tree of the chosen zones, uses the game's own Auto Swing or
+	             a tool click), tree mutation filter, Auto Collect fruit (prompt), loose fruit (also
+	             works alone), carries it out of the PvP zone. Walking only (Humanoid:MoveTo + path).
+	             Far trees / fruit: the game publishes them in EggGame.Trees attrs GuideTrees and
+	             GuideGroundFruits (JSON rows: zone, x, y, z, fruit, mutation, giant).
+	  Eggs       Auto Feed, Auto Take egg (rule), Auto Place egg in the pen, Auto Hatch, Equip
+	             best pets, Auto Sell pets by rarity at the Sell Shop (keeps mutated / giant).
+	  Upgrades   Training / incubators / unlock incubators / pen (cheapest first, only with cash),
+	             next axe with Time Points, Auto Train on your pad, better mounts and trails.
+	  Claims     Quests, daily gift, index rewards, offline earnings, group gift, Moon Egg.
+	  PvP        Auto Bat (attackers / fruit carriers / anyone) through the game's own bat script;
+	             waits while knocked down (ragdoll) instead of fighting the fall.
+	  Trackers   Tree, inventory, eggs, progress, session stats and a diagnostics report.
+
+	NOT INCLUDED ON PURPOSE
+	  Stealing other players' eggs, Robux products, speed / reach / damage changes, noclip
+	  (with a knockback it drops you into the void = ban), teleports the game does not offer.
+	=====================================================================================
+]]
+
+-- =====================================================================================
+-- 1. LOAD THE LIBRARY
+-- =====================================================================================
+
+local LIBRARY_URL = "https://raw.githubusercontent.com/Allanursulino/MultiUI.lua/refs/heads/main/Nova%20Lib%20MultiHub.lua"
+
+-- Phone executors: no console to read, so failures are also shown on screen; HttpGet has
+-- fallbacks; an older compiler without '//' or '::' gets a patched copy of the Library.
+local function notify(text)
+	warn("[MultiHub] " .. text)
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", { Title = "MultiHub", Text = text, Duration = 20 })
+	end)
+end
+
+local function httpGet(url)
+	local anyGame: any = game
+	local ok, body = pcall(function()
+		return anyGame:HttpGet(url)
+	end)
+	if ok and type(body) == "string" and body ~= "" then
+		return body
+	end
+	local env = getfenv()
+	local request = env.request or env.http_request
+		or (type(env.syn) == "table" and env.syn.request)
+		or (type(env.http) == "table" and env.http.request)
+		or (type(env.fluxus) == "table" and env.fluxus.request)
+	if type(request) == "function" then
+		local okRequest, response = pcall(request, { Url = url, Method = "GET" })
+		if okRequest and type(response) == "table" and type(response.Body) == "string" and response.Body ~= "" then
+			return response.Body
+		end
+	end
+	return nil, tostring(body)
+end
+
+local source, downloadError = httpGet(LIBRARY_URL)
+if not source then
+	notify("Could not download the Library: " .. tostring(downloadError))
+	return
+end
+
+local chunk, compileError = loadstring(source)
+if not chunk then
+	-- older Luau compilers: '(x :: any)' -> 'x', 'a // n' -> 'math.floor(a / n)'
+	local compat = source:gsub("%(([%w_%.]+) :: any%)", "%1")
+	compat = compat:gsub("(%b()) // (%d+)", "math.floor(%1 / %2)")
+	compat = compat:gsub("([%w_%.]+) // (%d+)", "math.floor(%1 / %2)")
+	chunk, compileError = loadstring(compat)
+end
+if not chunk then
+	notify("Could not compile the Library: " .. tostring(compileError))
+	return
+end
+
+local okLibrary, Library = pcall(chunk)
+if not okLibrary or type(Library) ~= "table" then
+	notify("Could not start the Library: " .. tostring(Library))
+	return
+end
+
+-- Everything below runs protected: an error at start is shown on screen (phones have no console)
+local MAIN_OK, MAIN_ERROR = xpcall(function()
+
+-- =====================================================================================
+-- 2. SERVICES
+-- =====================================================================================
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+local CollectionService = game:GetService("CollectionService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local GAME_NAME = "Chop a Tree and Grow an Egg"
+local VERSION = "1.9"
+
+-- =====================================================================================
+-- 3. HELPERS
+-- =====================================================================================
+
+local function L(en, ptbr, es)
+	return { en = en, ["pt-br"] = ptbr or en, es = es or en }
+end
+
+-- L(...) table + plain text (numbers, names) -> still a translatable table
+local function Lx(text, suffix)
+	local out = {}
+	for lang, value in text do
+		out[lang] = value .. tostring(suffix)
+	end
+	return out
+end
+
+local function T(text)
+	return Library:Translate(text)
+end
+
+local function isAlive()
+	return Library:GetDebugInfo().Alive == true
+end
+
+local connections = {}
+local function track(connection)
+	table.insert(connections, connection)
+	return connection
+end
+
+local function toast(content, kind)
+	Library:Notify({ Title = GAME_NAME, Content = content, Duration = 3, Type = kind or "info" })
+end
+
+local function getCharacter()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if humanoid and root and humanoid.Health > 0 then
+		return character, humanoid, root
+	end
+	return nil
+end
+
+local function flat(v)
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+local function serverNow()
+	return workspace:GetServerTimeNow()
+end
+
+local SUFFIXES = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td", "Qad", "Qid", "Sxd", "Spd", "Ocd", "Nod", "Vg" }
+local function fmt(n)
+	n = tonumber(n) or 0
+	if n ~= n then
+		return "0"
+	end
+	local negative = n < 0
+	n = math.abs(n)
+	local i = 1
+	while n >= 1000 and i < #SUFFIXES do
+		n /= 1000
+		i += 1
+	end
+	local text
+	if i == 1 then
+		text = tostring(math.floor(n + 0.5))
+	else
+		text = string.format(n >= 100 and "%.0f%s" or "%.1f%s", n, SUFFIXES[i])
+	end
+	return (negative and "-" or "") .. text
+end
+
+local function clock(seconds)
+	seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+	if seconds >= 3600 then
+		return string.format("%d:%02d:%02d", math.floor(seconds / 3600), math.floor((seconds % 3600) / 60), seconds % 60)
+	end
+	return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+end
+
+local function decode(text)
+	if type(text) ~= "string" or text == "" then
+		return {}
+	end
+	local ok, value = pcall(HttpService.JSONDecode, HttpService, text)
+	if ok and type(value) == "table" then
+		return value
+	end
+	return {}
+end
+
+-- Real executor: require() of a game module can drop this thread's identity, which breaks
+-- later UI calls ("lacking capability"). Remember it and put it back after each require.
+local env = getfenv()
+local getIdentity = env.getthreadidentity or env.getidentity
+local setIdentity = env.setthreadidentity or env.setidentity
+local BASE_IDENTITY = nil
+if type(getIdentity) == "function" then
+	local ok, id = pcall(getIdentity)
+	BASE_IDENTITY = ok and tonumber(id) or nil
+end
+local function restoreIdentity()
+	if BASE_IDENTITY and type(setIdentity) == "function" then
+		pcall(setIdentity, BASE_IDENTITY)
+	end
+end
+
+-- Named loops: Loops.start("x", 0.5, fn) / Loops.stop("x"). They stop by themselves on Unload.
+local Loops = { running = {}, errors = {} }
+
+function Loops.start(name, interval, step)
+	if Loops.running[name] then
+		return
+	end
+	local token = {}
+	Loops.running[name] = token
+	task.spawn(function()
+		while Loops.running[name] == token and isAlive() do
+			restoreIdentity()
+			local ok, err = pcall(step)
+			if not ok then
+				Loops.errors[name] = tostring(err)
+				warn(("[MultiHub] loop '%s' failed: %s"):format(name, tostring(err)))
+			end
+			task.wait(type(interval) == "function" and interval() or interval)
+		end
+		if Loops.running[name] == token then
+			Loops.running[name] = nil
+		end
+	end)
+end
+
+function Loops.stop(name)
+	Loops.running[name] = nil
+end
+
+function Loops.isRunning(name)
+	return Loops.running[name] ~= nil
+end
+
+function Loops.stopAll()
+	table.clear(Loops.running)
+end
+
+-- =====================================================================================
+-- 3.1 LANGUAGES (dropdown option labels; saved values stay in English)
+-- =====================================================================================
+
+Library:AddDictionary({
+	["Best unlocked zone"] = { ["pt-br"] = "Melhor zona liberada", es = "Mejor zona desbloqueada" },
+	["Chosen zones"] = { ["pt-br"] = "Zonas escolhidas", es = "Zonas elegidas" },
+	["Game Auto Swing"] = { ["pt-br"] = "Auto Swing do jogo", es = "Auto Swing del juego" },
+	["Tool click"] = { ["pt-br"] = "Clique da ferramenta", es = "Clic de la herramienta" },
+	["Any egg (when full)"] = { ["pt-br"] = "Qualquer ovo (quando cheio)", es = "Cualquier huevo (lleno)" },
+	["Never"] = { ["pt-br"] = "Nunca", es = "Nunca" },
+	["Lowest progress"] = { ["pt-br"] = "Menor progresso", es = "Menor progreso" },
+	["Highest progress"] = { ["pt-br"] = "Maior progresso", es = "Mayor progreso" },
+	["Best fruit first"] = { ["pt-br"] = "Melhor fruta primeiro", es = "Mejor fruta primero" },
+	["Worst fruit first"] = { ["pt-br"] = "Pior fruta primeiro", es = "Peor fruta primero" },
+	["Training"] = { ["pt-br"] = "Treino", es = "Entrenamiento" },
+	["Incubators"] = { ["pt-br"] = "Incubadoras", es = "Incubadoras" },
+	["Unlock incubators"] = { ["pt-br"] = "Desbloquear incubadoras", es = "Desbloquear incubadoras" },
+	["Pen"] = { ["pt-br"] = "Cercado", es = "Corral" },
+	["Auto"] = { ["pt-br"] = "Automático", es = "Automático" },
+	["Hold"] = { ["pt-br"] = "Segurar", es = "Mantener" },
+	["When idle"] = { ["pt-br"] = "Quando parado", es = "Cuando inactivo" },
+	["Attackers"] = { ["pt-br"] = "Quem me atacar", es = "Quien me ataque" },
+	["Fruit carriers"] = { ["pt-br"] = "Quem carrega fruta", es = "Quien lleva fruta" },
+	["Anyone"] = { ["pt-br"] = "Qualquer um", es = "Cualquiera" },
+	["Wait for new trees"] = { ["pt-br"] = "Esperar novas árvores", es = "Esperar nuevos árboles" },
+	["Farm a lower zone"] = { ["pt-br"] = "Farmar uma zona inferior", es = "Farmear una zona inferior" },
+	["Wait for one"] = { ["pt-br"] = "Esperar aparecer uma", es = "Esperar a que aparezca" },
+	["Best zone first"] = { ["pt-br"] = "Melhor zona primeiro", es = "Mejor zona primero" },
+	["Nearest first"] = { ["pt-br"] = "Mais perto primeiro", es = "Más cerca primero" },
+	["Chop normal trees"] = { ["pt-br"] = "Cortar árvores normais", es = "Talar árboles normales" },
+	["Always (no farm)"] = { ["pt-br"] = "Sempre (sem farm)", es = "Siempre (sin farm)" },
+})
+
+-- =====================================================================================
+-- 4. GAME LAYER (modules, remotes, attributes)
+-- =====================================================================================
+
+local G = {
+	modules = {},
+	moduleErrors = {},
+	modulePending = {},
+	sends = 0,
+	lastSend = "-",
+	log = {},
+	zoneCache = setmetatable({}, { __mode = "k" }),
+}
+
+-- Fallback lists copied from the dump (used only if a module cannot be required).
+local FALLBACK_ZONES = {
+	"Apple Orchard", "Banana Beach", "Strawberry Garden", "Grape Vineyard", "Bramble Woods", "Zen Garden",
+	"Mango Jungle", "Pepper Canyon", "Pineapple Island", "Watermelon Farm", "Dragon Volcano", "Golden Temple",
+	"Sky Kingdom", "Starfall Orchard", "Celestial Palace", "Crystal Roots", "Spirit Forest", "Thunder Peaks",
+	"Abyssal Reef", "Ember Wastes", "Frozen Throne", "Cosmic Gate",
+	"Steam Factory", "Neon City", "Mecha Fortress",
+	"Cyber Lab", "Orbital Station", "Quantum Core",
+}
+local FALLBACK_EGGS = {
+	"Moss Egg", "Sand Egg", "Stone Egg", "Wood Egg", "Water Egg", "Ice Egg", "Slime Egg", "Cloud Egg",
+	"Amethyst Egg", "Storm Egg", "Lava Egg", "Obsidian Egg", "Aurora Egg", "Abyss Egg", "Astral Egg",
+	"Crystal Egg", "Spirit Egg", "Thunder Egg", "Coral Egg", "Ember Egg", "Glacier Egg", "Nova Egg",
+	"Steam Egg", "Neon Egg", "Mecha Egg", "Cyber Egg", "Orbit Egg", "Quantum Egg",
+}
+local FALLBACK_MUTATIONS = {
+	"Shiny", "Wet", "Bloom", "Electric", "Chocolate", "Gold", "Toxic", "Candy Cane", "Diamond", "Rainbow",
+	"Volcanic", "Dark Matter", "Frozen", "Void", "Astral", "Nebula", "Divine", "Glitched",
+}
+local TIERS = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Secret", "Supreme", "Celestial", "Cosmic" }
+
+function G.note(line)
+	table.insert(G.log, 1, string.format("[%s] %s", clock(os.clock()), tostring(line)))
+	while #G.log > 40 do
+		table.remove(G.log)
+	end
+end
+
+local function requireModule(key, instance)
+	local cached = G.modules[key]
+	if cached then
+		return cached
+	end
+	if not instance or not instance:IsA("ModuleScript") then
+		G.moduleErrors[key] = "not found (yet)"
+		return nil
+	end
+	if G.modulePending[key] then
+		return nil -- still loading: the caller uses its fallback
+	end
+	-- require() runs in its OWN thread: on executors without setthreadidentity (many phones) it
+	-- lowers the identity of the calling thread for good, and the window could not be created.
+	G.modulePending[key] = true
+	task.spawn(function()
+		local ok, value = pcall(require, instance)
+		if ok and value ~= nil then
+			G.modules[key] = value
+			G.moduleErrors[key] = nil
+		else
+			G.moduleErrors[key] = tostring(value)
+		end
+		G.modulePending[key] = nil
+	end)
+	local limit = os.clock() + 3 -- a module that never answers must not hold the window
+	while G.modulePending[key] and os.clock() < limit do
+		task.wait()
+	end
+	return G.modules[key]
+end
+
+function G.eggGame()
+	return ReplicatedStorage:FindFirstChild("EggGame")
+end
+
+-- ReplicatedStorage.EggGame.<name> (Config, Trees, Zones, Quests)
+function G.mod(name)
+	local folder = G.eggGame()
+	return requireModule("EggGame." .. name, folder and folder:FindFirstChild(name))
+end
+
+-- ReplicatedStorage.Shared.Config (layout, gates)
+function G.shared()
+	local folder = ReplicatedStorage:FindFirstChild("Shared")
+	return requireModule("Shared.Config", folder and folder:FindFirstChild("Config"))
+end
+
+function G.remote(name)
+	local folder = G.eggGame()
+	local remotes = folder and folder:FindFirstChild("Remotes")
+	return remotes and remotes:FindFirstChild(name)
+end
+
+-- Human pacing: never two requests closer than ~0.6-1.0 s (a player cannot click faster),
+-- whatever loop sends them. The server sees the same rhythm as a person using the menus.
+G.nextSendAt = 0
+function G.pace()
+	local wait = G.nextSendAt - os.clock()
+	if wait > 0 then
+		task.wait(wait)
+	end
+	G.nextSendAt = os.clock() + 0.6 + math.random() * 0.4
+end
+
+-- One request exactly like the game's client: EggGame.Remotes.<name>:FireServer(...)
+function G.fire(name, ...)
+	local remote = G.remote(name)
+	if not remote or not remote:IsA("RemoteEvent") then
+		return false, "remote " .. name .. " not found"
+	end
+	G.pace()
+	local args = table.pack(...)
+	local ok, err = pcall(function()
+		remote:FireServer(table.unpack(args, 1, args.n))
+	end)
+	restoreIdentity()
+	if ok then
+		G.sends += 1
+		G.lastSend = name .. " " .. tostring(args[1] or "")
+		return true
+	end
+	return false, tostring(err)
+end
+
+-- EggGame.Remotes.<name>:InvokeServer(...) with a pcall (the game does the same).
+function G.invoke(name, ...)
+	local remote = G.remote(name)
+	if not remote or not remote:IsA("RemoteFunction") then
+		return false, "remote " .. name .. " not found"
+	end
+	G.pace()
+	local args = table.pack(...)
+	local result = table.pack(pcall(function()
+		return remote:InvokeServer(table.unpack(args, 1, args.n))
+	end))
+	restoreIdentity()
+	if result[1] then
+		G.sends += 1
+		G.lastSend = name .. " " .. tostring(args[1] or "")
+	end
+	return table.unpack(result, 1, result.n)
+end
+
+-- Player values ------------------------------------------------------------------------
+
+function G.num(name)
+	local value = tonumber(LocalPlayer:GetAttribute(name))
+	if not value or value ~= value then
+		return 0
+	end
+	return value
+end
+
+function G.cash()
+	local wallet = LocalPlayer:FindFirstChild("Wallet")
+	local cash = wallet and wallet:FindFirstChild("Cash")
+	if cash and (cash:IsA("IntValue") or cash:IsA("NumberValue")) then
+		return tonumber(cash.Value) or 0
+	end
+	return 0
+end
+
+function G.carried()
+	return LocalPlayer:GetAttribute("CarriedFruit")
+end
+
+function G.plot()
+	local Zones = G.mod("Zones")
+	if type(Zones) == "table" and type(Zones.plotOf) == "function" then
+		local ok, plot = pcall(Zones.plotOf, LocalPlayer)
+		if ok and plot then
+			return plot
+		end
+	end
+	local plots = workspace:FindFirstChild("Plots")
+	local id = LocalPlayer:GetAttribute("PlotId")
+	if plots and id ~= nil then
+		return plots:FindFirstChild("Plot" .. tostring(id))
+	end
+	return nil
+end
+
+function G.inBase(pos)
+	local plot = G.plot()
+	local plate = plot and plot:FindFirstChild("Plate")
+	if plate and plate:IsA("BasePart") then
+		local rel = plate.CFrame:PointToObjectSpace(pos)
+		return math.abs(rel.X) <= plate.Size.X / 2 and math.abs(rel.Z) <= plate.Size.Z / 2
+	end
+	return false
+end
+
+-- Tree zones ----------------------------------------------------------------------------
+
+function G.zoneGrounds()
+	local out = {}
+	local lobby = workspace:FindFirstChild("Lobby")
+	local zones = lobby and lobby:FindFirstChild("TreeZones")
+	if zones then
+		for _, zone in zones:GetChildren() do
+			local ground = zone:FindFirstChild("Ground")
+			if ground and ground:IsA("BasePart") then
+				table.insert(out, { zone = tonumber(zone:GetAttribute("Zone")), ground = ground, model = zone })
+			end
+		end
+	end
+	return out
+end
+
+function G.zoneAt(pos)
+	for _, entry in G.zoneGrounds() do
+		local rel = entry.ground.CFrame:PointToObjectSpace(pos)
+		if math.abs(rel.X) <= entry.ground.Size.X / 2 and math.abs(rel.Z) <= entry.ground.Size.Z / 2 then
+			return entry.zone or 0, entry
+		end
+	end
+	return nil
+end
+
+-- Same rule as Zones.isPvP: inside any tree zone ground.
+function G.isPvP(pos)
+	return G.zoneAt(pos) ~= nil
+end
+
+function G.zoneInfo(index)
+	local Trees = G.mod("Trees")
+	local zone = type(Trees) == "table" and type(Trees.Zones) == "table" and Trees.Zones[index]
+	return zone
+end
+
+function G.zoneNames()
+	local Trees = G.mod("Trees")
+	local names = {}
+	if type(Trees) == "table" and type(Trees.Zones) == "table" then
+		for _, zone in Trees.Zones do
+			table.insert(names, tostring(zone.Name))
+		end
+	end
+	if #names == 0 then
+		return table.clone(FALLBACK_ZONES)
+	end
+	return names
+end
+
+function G.zoneForce(index)
+	local Trees = G.mod("Trees")
+	if type(Trees) == "table" and type(Trees.recommendedForce) == "function" then
+		local ok, value = pcall(Trees.recommendedForce, index)
+		if ok and tonumber(value) then
+			return tonumber(value)
+		end
+	end
+	return 0
+end
+
+-- Same rule as ForceGates: zones before ForceGate.FirstZone are always open; others need Force.
+function G.zoneOpen(index)
+	local shared = G.shared()
+	local first = type(shared) == "table" and type(shared.ForceGate) == "table" and shared.ForceGate.FirstZone or 2
+	if index < first then
+		return true
+	end
+	return G.num("Force") >= G.zoneForce(index)
+end
+
+function G.bestOpenZone()
+	local best = 1
+	for i = 1, #G.zoneNames() do
+		if G.zoneOpen(i) then
+			best = i
+		end
+	end
+	return best
+end
+
+-- Curtain (closes the tree zones every few minutes)
+function G.curtain()
+	local folder = G.eggGame()
+	local trees = folder and folder:FindFirstChild("Trees")
+	local closed = trees and trees:GetAttribute("CurtainClosed") == true or false
+	local nextClose = trees and tonumber(trees:GetAttribute("CurtainNextClose"))
+	local openAt = trees and tonumber(trees:GetAttribute("CurtainOpenAt"))
+	local now = serverNow()
+	return {
+		closed = closed,
+		closesIn = (not closed and nextClose) and (nextClose - now) or nil,
+		opensIn = (closed and openAt) and (openAt - now) or nil,
+	}
+end
+
+-- Point just outside the forest curtain (same as the game's FruitRun "home" arrow).
+function G.homePoint()
+	local lobby = workspace:FindFirstChild("Lobby")
+	local curtain = lobby and lobby:FindFirstChild("ForestCurtain")
+	if curtain and curtain:IsA("Model") then
+		local p = curtain:GetPivot().Position
+		local v = Vector3.new(p.X, 0, p.Z)
+		local dir = v.Magnitude > 0 and -v.Unit or Vector3.new(1, 0, 0)
+		local out = v + dir * 6
+		return Vector3.new(out.X, p.Y, out.Z)
+	end
+	return nil
+end
+
+-- Trees ------------------------------------------------------------------------------------
+
+local function treeTrunk(model)
+	local trunk = model:FindFirstChild("TrunkBase")
+	if not (trunk and trunk:IsA("BasePart")) then
+		trunk = model:FindFirstChild("Trunk", true)
+	end
+	if trunk and trunk:IsA("BasePart") then
+		return trunk.Position
+	end
+	return model:GetPivot().Position
+end
+
+function G.treeZone(model, pos)
+	-- trees carry their zone number (the game's ForceFlash reads the same attribute)
+	local attr = tonumber(model:GetAttribute("Zone"))
+	if attr then
+		return attr
+	end
+	local cached = G.zoneCache[model]
+	if cached then
+		return cached
+	end
+	local zone = G.zoneAt(pos)
+	if zone then
+		G.zoneCache[model] = zone
+	end
+	return zone
+end
+
+-- Standing trees you may chop (OnlyFor trees of other players are hidden by the game).
+function G.trees()
+	local out = {}
+	for _, model in CollectionService:GetTagged("FruitTree") do
+		if model:IsA("Model") and model.Parent and model:GetAttribute("State") == "Standing" then
+			local onlyFor = model:GetAttribute("OnlyFor")
+			if typeof(onlyFor) ~= "number" or onlyFor == LocalPlayer.UserId then
+				local pos = treeTrunk(model)
+				table.insert(out, {
+					model = model,
+					pos = pos,
+					zone = G.treeZone(model, pos),
+					mutation = model:GetAttribute("Mutation"),
+					health = tonumber(model:GetAttribute("Health")) or 0,
+					max = math.max(tonumber(model:GetAttribute("MaxHealth")) or 1, 1),
+				})
+			end
+		end
+	end
+	return out
+end
+
+-- Ground fruits (workspace.GroundFruits) that you may pick up.
+function G.groundFruits()
+	local out = {}
+	local folder = workspace:FindFirstChild("GroundFruits")
+	if not folder then
+		return out
+	end
+	for _, model in folder:GetChildren() do
+		if model:IsA("Model") then
+			local onlyFor = model:GetAttribute("OnlyFor")
+			if typeof(onlyFor) ~= "number" or onlyFor == LocalPlayer.UserId then
+				local prompt = model:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if prompt then
+					table.insert(out, { model = model, prompt = prompt, onlyFor = onlyFor })
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Every tree / ground fruit of the map, also the ones too far away to be streamed in.
+-- The server publishes them on EggGame.Trees (the game's QuestGuide reads the same rows).
+G.guideCache = {}
+function G.guide(attribute)
+	local folder = G.eggGame()
+	local holder = folder and folder:FindFirstChild("Trees")
+	local text = holder and holder:GetAttribute(attribute)
+	if typeof(text) ~= "string" or text == "" then
+		return {}
+	end
+	local cached = G.guideCache[attribute]
+	if cached and cached.text == text then
+		return cached.rows
+	end
+	local rows = {}
+	for _, row in decode(text) do
+		if type(row) == "table" and type(row[1]) == "number" and type(row[2]) == "number" and type(row[4]) == "number" then
+			table.insert(rows, {
+				zone = row[1],
+				pos = Vector3.new(row[2], tonumber(row[3]) or 0, row[4]),
+				fruit = row[5],
+				mutation = type(row[6]) == "string" and row[6] or "Normal",
+				giant = tonumber(row[7]) or 0,
+			})
+		end
+	end
+	G.guideCache[attribute] = { text = text, rows = rows }
+	return rows
+end
+
+-- Mutation names ("Normal" left out), in the game's order.
+function G.mutationNames()
+	local Config = G.mod("Config")
+	local names = {}
+	if type(Config) == "table" and type(Config.Mutations) == "table" then
+		for _, mutation in Config.Mutations do
+			if type(mutation) == "table" and mutation.Name ~= nil and mutation.Name ~= "Normal" then
+				table.insert(names, tostring(mutation.Name))
+			end
+		end
+	end
+	return #names > 0 and names or table.clone(FALLBACK_MUTATIONS)
+end
+
+-- "Gold+Shiny" -> { "Gold", "Shiny" } (a tree or fruit can have more than one)
+function G.mutationParts(text)
+	local parts = {}
+	if typeof(text) == "string" then
+		for name in string.gmatch(text, "[^+]+") do
+			if name ~= "Normal" then
+				table.insert(parts, name)
+			end
+		end
+	end
+	return parts
+end
+
+-- Event fruit (Meteor Fruit) belongs to the Giant Egg event, not to your incubators.
+function G.isEventFruit(name)
+	local shared = G.shared()
+	local event = type(shared) == "table" and type(shared.GiantEgg) == "table" and shared.GiantEgg.Fruit
+	return name ~= nil and name == (type(event) == "table" and event.Name or "Meteor Fruit")
+end
+
+-- Fruit the auto feed may use. Chestnuts (Christmas Shop, 0 XP, give the egg a mutation) are left
+-- for you to choose the egg; Giant Egg event fruit does not go into an incubator.
+function G.feedable(tool)
+	if tool:GetAttribute("GiantEggId") ~= nil then
+		return false
+	end
+	local Config = G.mod("Config")
+	local event = type(Config) == "table" and type(Config.Christmas) == "table" and Config.Christmas.Chestnut
+	return tool:GetAttribute("Fruit") ~= (type(event) == "table" and event.Name or "Chestnut")
+end
+
+-- Seconds a fruit stays on the ground.
+function G.fruitSeconds()
+	local Config = G.mod("Config")
+	local carry = type(Config) == "table" and type(Config.Carry) == "table" and Config.Carry
+	return carry and tonumber(carry.GroundFruitSeconds) or 45
+end
+
+-- Entrance of a zone (published by the server for every zone, near or far).
+function G.gate(zone)
+	for _, row in G.guide("GuideGates") do
+		if row.zone == zone then
+			return row.pos
+		end
+	end
+	return nil
+end
+
+function G.promptPos(prompt, fallback)
+	local parent = prompt and prompt.Parent
+	if parent and parent:IsA("Attachment") then
+		return parent.WorldPosition
+	elseif parent and parent:IsA("BasePart") then
+		return parent.Position
+	end
+	if fallback then
+		return fallback:GetPivot().Position
+	end
+	return nil
+end
+
+-- Triggers a ProximityPrompt like a player: press, hold the FULL HoldDuration, release.
+-- Never the executor's fireproximityprompt: it skips the hold (fruit 0.5 s, egg 1.5 s...) and
+-- works out of reach, both of which the server can see. Only inside the prompt's range.
+function G.firePrompt(prompt, _mode)
+	if not prompt or not prompt.Parent or not prompt.Enabled then
+		return false
+	end
+	local _, _, root = getCharacter()
+	local at = G.promptPos(prompt)
+	local range = tonumber(prompt.MaxActivationDistance) or 10
+	if not root or not at or (at - root.Position).Magnitude > range - 0.5 then
+		return false
+	end
+	local hold = tonumber(prompt.HoldDuration) or 0
+	local okBegin = pcall(function()
+		prompt:InputHoldBegin()
+	end)
+	if not okBegin then
+		return false
+	end
+	task.wait(hold + 0.2 + math.random() * 0.25)
+	pcall(function()
+		prompt:InputHoldEnd()
+	end)
+	restoreIdentity()
+	G.sends += 1
+	G.lastSend = "prompt(hold) " .. tostring(prompt.Name)
+	return true
+end
+
+-- Tools / inventory ------------------------------------------------------------------------
+
+function G.tools()
+	local out = {}
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	for _, holder in { backpack, LocalPlayer.Character } do
+		if holder then
+			for _, tool in holder:GetChildren() do
+				if tool:IsA("Tool") then
+					table.insert(out, tool)
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Same rule as Config.inventoryCategory.
+function G.category(tool)
+	if tool:GetAttribute("PetSpecies") ~= nil then
+		return "Pets"
+	elseif tool:GetAttribute("EggTier") ~= nil then
+		return "Eggs"
+	elseif tool:GetAttribute("Fruit") ~= nil then
+		return "Fruits"
+	end
+	return "Equipment"
+end
+
+function G.inventory()
+	local inv = { Pets = {}, Eggs = {}, Fruits = {}, Equipment = {} }
+	for _, tool in G.tools() do
+		table.insert(inv[G.category(tool)], tool)
+	end
+	return inv
+end
+
+function G.invMax(kind)
+	local Config = G.mod("Config")
+	local max = type(Config) == "table" and type(Config.InventoryMax) == "table" and Config.InventoryMax[kind]
+	return tonumber(max) or ({ Pets = 100, Eggs = 100, Fruits = 200, Equipment = 100 })[kind] or 100
+end
+
+function G.axe()
+	for _, tool in G.tools() do
+		if CollectionService:HasTag(tool, "EggGameAxe") then
+			return tool
+		end
+	end
+	return nil
+end
+
+function G.held()
+	local character = LocalPlayer.Character
+	return character and character:FindFirstChildOfClass("Tool")
+end
+
+function G.equip(tool)
+	local _, humanoid = getCharacter()
+	if not humanoid or not tool then
+		return false
+	end
+	if tool.Parent == LocalPlayer.Character then
+		return true
+	end
+	pcall(function()
+		humanoid:EquipTool(tool)
+	end)
+	return tool.Parent == LocalPlayer.Character
+end
+
+function G.unequip()
+	local _, humanoid = getCharacter()
+	if humanoid and G.held() then
+		pcall(function()
+			humanoid:UnequipTools()
+		end)
+	end
+end
+
+function G.fruitInfo(name)
+	local Config = G.mod("Config")
+	if type(Config) == "table" and type(Config.fruit) == "function" then
+		local ok, info = pcall(Config.fruit, name)
+		if ok and type(info) == "table" then
+			return info
+		end
+	end
+	return nil
+end
+
+-- Feeding value of a fruit tool (XP attr, else the fruit table XP).
+function G.fruitXP(tool)
+	local xp = tonumber(tool:GetAttribute("XP"))
+	if xp then
+		return xp
+	end
+	local info = G.fruitInfo(tool:GetAttribute("Fruit"))
+	return info and tonumber(info.XP) or 0
+end
+
+function G.eggName(key)
+	local Config = G.mod("Config")
+	if type(Config) == "table" and type(Config.EggByKey) == "table" and Config.EggByKey[key] then
+		return tostring(Config.EggByKey[key].Name)
+	end
+	return tostring(key or "?")
+end
+
+function G.eggIndexByKey(key)
+	local Config = G.mod("Config")
+	if type(Config) == "table" and type(Config.EggByKey) == "table" and Config.EggByKey[key] then
+		return tonumber(Config.EggByKey[key].Index) or 0
+	end
+	return 0
+end
+
+function G.eggIndexByName(name)
+	local Config = G.mod("Config")
+	if type(Config) == "table" and type(Config.Eggs) == "table" then
+		for i, egg in Config.Eggs do
+			if egg.Name == name then
+				return i
+			end
+		end
+	end
+	return table.find(FALLBACK_EGGS, name) or 0
+end
+
+function G.eggNames()
+	local Config = G.mod("Config")
+	local names = {}
+	if type(Config) == "table" and type(Config.Eggs) == "table" then
+		for _, egg in Config.Eggs do
+			table.insert(names, tostring(egg.Name))
+		end
+	end
+	if #names == 0 then
+		return table.clone(FALLBACK_EGGS)
+	end
+	return names
+end
+
+function G.eggProgress(key, xp)
+	local Config = G.mod("Config")
+	if type(Config) == "table" and type(Config.eggProgress) == "function" then
+		local ok, value = pcall(Config.eggProgress, key, xp)
+		if ok and tonumber(value) then
+			return tonumber(value)
+		end
+	end
+	return 0
+end
+
+-- Incubators of your plot (attrs from the dump: EggTier, EggXP, EggInside, Locked, Slot...)
+function G.incubators()
+	local out = {}
+	local plot = G.plot()
+	local folder = plot and plot:FindFirstChild("Incubators")
+	if not folder then
+		return out
+	end
+	for _, model in folder:GetChildren() do
+		local owner = model:GetAttribute("OwnerUserId")
+		if owner == nil or owner == LocalPlayer.UserId then
+			local slot = tonumber(string.match(model.Name, "%d+")) or 0
+			local prompt = model:FindFirstChild("EggPrompt", true)
+			local key = model:GetAttribute("EggTier")
+			local xp = tonumber(model:GetAttribute("EggXP")) or 0
+			table.insert(out, {
+				model = model,
+				slot = slot,
+				key = key,
+				xp = xp,
+				progress = typeof(key) == "string" and G.eggProgress(key, xp) or 0,
+				inside = model:GetAttribute("EggInside") == true,
+				locked = model:GetAttribute("Locked") == true,
+				mutation = model:GetAttribute("EggMutation"),
+				giant = tonumber(model:GetAttribute("EggGiant")) or 0,
+				prompt = prompt and prompt:IsA("ProximityPrompt") and prompt or nil,
+				pos = (prompt and G.promptPos(prompt)) or model:GetPivot().Position,
+			})
+		end
+	end
+	table.sort(out, function(a, b)
+		return a.slot < b.slot
+	end)
+	return out
+end
+
+function G.penEggs()
+	return decode(LocalPlayer:GetAttribute("PenEggs"))
+end
+
+function G.penPets()
+	return decode(LocalPlayer:GetAttribute("PenPets"))
+end
+
+function G.penEggsMax()
+	local Config = G.mod("Config")
+	return type(Config) == "table" and tonumber(Config.PenEggsMax) or 4
+end
+
+-- Pen eggs in the world (Plot.Eggs models, attrs EggId / Ready / GrowStart / GrowSeconds)
+function G.penEggModels()
+	local out = {}
+	local plot = G.plot()
+	local eggs = plot and plot:FindFirstChild("Eggs")
+	if eggs then
+		for _, model in eggs:GetChildren() do
+			if model:IsA("Model") and model:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+				table.insert(out, model)
+			end
+		end
+	end
+	return out
+end
+
+-- Middle of your pen (Zones.pen bounds in the plot's design space -> world).
+function G.penPoint()
+	local plot = G.plot()
+	local Zones = G.mod("Zones")
+	if plot and type(Zones) == "table" and type(Zones.pen) == "function" then
+		local ok, pen = pcall(Zones.pen, plot)
+		if ok and type(pen) == "table" and pen.frame and pen.frame.cframe then
+			local scale = pen.frame.scale or 1
+			local d = (pen.d1 + pen.d2) / 2
+			local okPoint, point = pcall(function()
+				return pen.frame.cframe:PointToWorldSpace(Vector3.new(0, 0, -d * scale))
+			end)
+			if okPoint and point then
+				return point + Vector3.new(0, 3, 0)
+			end
+		end
+	end
+	return nil
+end
+
+function G.inPen(pos)
+	local plot = G.plot()
+	local Zones = G.mod("Zones")
+	if plot and type(Zones) == "table" and type(Zones.isInPen) == "function" then
+		local ok, inside = pcall(Zones.isInPen, plot, pos)
+		return ok and inside == true
+	end
+	return false
+end
+
+-- Training pad of your plot (Base.Training.TrainingSpot, else the log).
+function G.trainingSpot()
+	local plot = G.plot()
+	local base = plot and plot:FindFirstChild("Base")
+	local training = base and base:FindFirstChild("Training")
+	local spot = training and training:FindFirstChild("TrainingSpot")
+	if spot and spot:IsA("BasePart") then
+		return spot.Position
+	end
+	local log = training and training:FindFirstChild("TrainingLog")
+	if log and log:IsA("Model") then
+		return log:GetPivot().Position
+	end
+	return nil
+end
+
+-- Upgrade signs of your plot (tag IncubatorSign).
+function G.signs()
+	local out = {}
+	for _, sign in CollectionService:GetTagged("IncubatorSign") do
+		if sign:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+			local kind = sign:GetAttribute("Kind")
+			local entry = {
+				model = sign,
+				kind = kind == "Training" and "Training" or (kind == "Pen" and "Pen" or "Incubator"),
+				slot = sign:GetAttribute("Slot"),
+				level = tonumber(sign:GetAttribute("Level")) or 0,
+				price = tonumber(sign:GetAttribute("Price")) or -1,
+				locked = sign:GetAttribute("Locked") == true,
+			}
+			local board = sign:FindFirstChild("Board")
+			entry.pos = (board and board:IsA("BasePart")) and board.Position or sign:GetPivot().Position
+			table.insert(out, entry)
+		end
+	end
+	return out
+end
+
+function G.sellPad()
+	local lobby = workspace:FindFirstChild("Lobby")
+	local shop = lobby and lobby:FindFirstChild("SellShop")
+	local pad = shop and shop:GetAttribute("Pad")
+	if typeof(pad) == "Vector3" then
+		return pad
+	end
+	if shop and shop:IsA("Model") then
+		return shop:GetPivot().Position
+	end
+	return nil
+end
+
+function G.petPrice(tool)
+	local Config = G.mod("Config")
+	if type(Config) == "table" and type(Config.petSellPrice) == "function" then
+		local ok, price = pcall(Config.petSellPrice, tool:GetAttribute("PetTier"), tool:GetAttribute("PetMutation") or "Normal", tonumber(tool:GetAttribute("PetGiant")) or 0, tool:GetAttribute("PetSpecies"))
+		if ok and tonumber(price) then
+			return tonumber(price)
+		end
+	end
+	return 0
+end
+
+-- =====================================================================================
+-- 5. SETTINGS (updated by the controls' Callbacks)
+-- =====================================================================================
+
+local Settings = {
+	paused = false,
+	tick = 0.15,
+	promptMode = "Hold",
+	-- farm
+	farm = false,
+	zoneMode = "Best unlocked zone",
+	zones = { "Apple Orchard" },
+	swingMode = "Game Auto Swing",
+	collect = true,
+	anyFruit = false,
+	looseRange = 200,
+	looseOrder = "Best zone first",
+	looseWait = true,
+	looseFilter = false,
+	mutOnly = false,
+	mutFirst = true,
+	mutations = {},
+	mutAllZones = true,
+	mutMissing = "Wait for one",
+	avoidCurtain = true,
+	-- eggs
+	feed = false,
+	feedBatch = 3,
+	feedOrder = "Lowest progress",
+	fruitOrder = "Best fruit first",
+	take = false,
+	takeAt = "Any egg (when full)",
+	place = false,
+	hatch = false,
+	equipBest = false,
+	sell = false,
+	sellTiers = { "Common", "Uncommon" },
+	keepMutated = true,
+	keepGiant = true,
+	sellBatch = 5,
+	-- upgrades
+	upgrade = false,
+	upgradeKinds = { "Training", "Incubators", "Unlock incubators", "Pen" },
+	keepCash = 0,
+	axe = false,
+	train = false,
+	trainMode = "When idle",
+	emptyZone = "Wait for new trees",
+	mountBuy = false,
+	mountEquip = false,
+	freeGift = false,
+	moonEgg = false,
+	trail = false,
+	-- pvp (bat)
+	bat = false,
+	batTargets = { "Attackers" },
+	batRange = 20,
+	-- claims
+	quests = false,
+	daily = false,
+	index = false,
+	offline = false,
+}
+
+-- =====================================================================================
+-- 6. MOVER (Humanoid:MoveTo only, no teleports)
+--    · runs every frame (Heartbeat), so the walk never pauses between worker ticks
+--    · follows PathfindingService paths with look-ahead (aims at the furthest waypoint in
+--      clear line of sight, so it does not brake at every waypoint)
+--    · checks walls at foot and chest height and that there is ground ahead (no falls)
+--    · steers around obstacles while a path is computing, hops low blocks,
+--      and unsticks itself (jump -> new path -> side step) when it stops moving
+-- =====================================================================================
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- First solid (CanCollide) hit along offset, ignoring your own character.
+local function castSolid(from, offset)
+	if offset.Magnitude < 0.05 then
+		return nil
+	end
+	local ignore = { workspace.CurrentCamera }
+	if LocalPlayer.Character then
+		table.insert(ignore, LocalPlayer.Character)
+	end
+	local origin, direction, left = from, offset.Unit, offset.Magnitude
+	for _ = 1, 6 do
+		rayParams.FilterDescendantsInstances = ignore
+		local ok, hit = pcall(workspace.Raycast, workspace, origin, direction * left, rayParams)
+		if not ok or not hit then
+			return nil
+		end
+		local part = hit.Instance
+		if part and part:IsA("BasePart") and part.CanCollide then
+			return hit
+		end
+		table.insert(ignore, part)
+		left -= (hit.Position - origin).Magnitude + 0.01
+		origin = hit.Position + direction * 0.01
+		if left <= 0 then
+			return nil
+		end
+	end
+	return nil
+end
+
+local function hasGround(point)
+	return castSolid(point + Vector3.new(0, 3, 0), Vector3.new(0, -16, 0)) ~= nil
+end
+
+local BODY_HALF = 1.4
+
+-- Clear walk from the root to point: no wall at foot / chest height and ground under the way.
+local function clearLine(root, point, groundStep)
+	local offset = flat(point - root.Position)
+	local distance = offset.Magnitude
+	if distance < 0.5 then
+		return true
+	end
+	-- three lines per height (middle and both shoulders), so corners do not catch the body
+	local side = Vector3.new(-offset.Z, 0, offset.X).Unit * BODY_HALF
+	for _, dy in { -1.9, 0.8 } do
+		for _, k in { 0, 1, -1 } do
+			if castSolid(root.Position + Vector3.new(0, dy, 0) + side * k, offset) then
+				return false
+			end
+		end
+	end
+	if groundStep then
+		local d = math.min(groundStep, distance)
+		while d <= distance + 0.01 do
+			if not hasGround(root.Position + offset.Unit * d) then
+				return false
+			end
+			d += groundStep
+		end
+	end
+	return true
+end
+
+-- { goal height, may jump, extra room around the body }: wide path first, then tighter ones
+local PATH_TRIES = { { 0, false, 1 }, { 0, true, 0 }, { 4, true, -0.5 } }
+local STEER_ANGLES = { 0, 25, 50, 75, 100, 135 }
+
+local Mover = {
+	goal = nil,
+	wanted = 0,
+	humanoid = nil,
+	waypoints = nil,
+	wpIndex = 0,
+	pathGoal = nil,
+	pathPending = false,
+	pathGen = 0,
+	lastPathAt = -99,
+	failures = 0,
+	lastPos = nil,
+	lastMoveAt = 0,
+	stuckStage = 0,
+	sideDir = nil,
+	sideUntil = 0,
+	checkAt = -99,
+	directClear = false,
+	steerAt = -99,
+	steerPoint = nil,
+	lastSteer = 0,
+	lastJumpAt = -99,
+	mode = "idle",
+	-- long walks are cut in legs (zone entrances, then ~100 studs at a time)
+	leg = nil,
+	legShift = 0,
+	-- real progress (rubbing along a wall moves the body but goes nowhere)
+	sampleAt = 0,
+	samplePos = nil,
+	slowUntil = -99,
+	noDirectUntil = -99,
+	steerSide = 1,
+	steerSideAt = -99,
+}
+
+function Mover.reset()
+	Mover.goal = nil
+	Mover.waypoints = nil
+	Mover.wpIndex = 0
+	Mover.pathGoal = nil
+	Mover.pathGen += 1
+	Mover.failures = 0
+	Mover.lastPos = nil
+	Mover.lastMoveAt = os.clock()
+	Mover.stuckStage = 0
+	Mover.sideUntil = 0
+	Mover.checkAt = -99
+	Mover.steerPoint = nil
+	Mover.leg = nil
+	Mover.legShift = 0
+	Mover.samplePos = nil
+	Mover.slowUntil = -99
+	Mover.noDirectUntil = -99
+	Mover.mode = "idle"
+end
+
+function Mover.stop()
+	local _, humanoid, root = getCharacter()
+	if humanoid and root and Mover.goal then
+		pcall(function()
+			humanoid:MoveTo(root.Position)
+		end)
+	end
+	Mover.reset()
+end
+
+-- The ControlModule clears Humanoid.Jump every frame, so jumps go through the state machine.
+local function jump(humanoid)
+	local now = os.clock()
+	if now - Mover.lastJumpAt < 0.7 or humanoid.FloorMaterial == Enum.Material.Air then
+		return
+	end
+	Mover.lastJumpAt = now
+	pcall(function()
+		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+	end)
+end
+
+function Mover.requestPath(humanoid, root, goal, force)
+	local now = os.clock()
+	if Mover.pathPending or (not force and now - Mover.lastPathAt < 0.6) then
+		return
+	end
+	Mover.pathPending = true
+	Mover.lastPathAt = now
+	local gen = Mover.pathGen
+	local from = root.Position
+	local radius = math.clamp(root.Size.X / 2 + 1, 1.5, 3)
+	local height = math.clamp((tonumber(humanoid.HipHeight) or 2) + root.Size.Y * 1.5, 4, 7)
+	task.spawn(function()
+		local found = nil
+		for _, try in PATH_TRIES do
+			local ok, points = pcall(function()
+				local path = PathfindingService:CreatePath({
+					AgentCanClimb = false,
+					AgentRadius = math.max(radius + try[3], 1),
+					AgentHeight = height,
+					AgentCanJump = try[2],
+					WaypointSpacing = 5,
+				})
+				path:ComputeAsync(from, goal + Vector3.new(0, try[1], 0))
+				if path.Status == Enum.PathStatus.Success then
+					return path:GetWaypoints()
+				end
+				return nil
+			end)
+			restoreIdentity()
+			if ok and type(points) == "table" and #points >= 2 then
+				found = points
+				break
+			end
+			if gen ~= Mover.pathGen or not isAlive() then
+				break
+			end
+		end
+		Mover.pathPending = false
+		if gen ~= Mover.pathGen or not Mover.goal then
+			return
+		end
+		if found then
+			Mover.legShift = 0
+			Mover.waypoints = found
+			Mover.wpIndex = 2
+			Mover.pathGoal = goal
+		else
+			Mover.failures += 1
+			Mover.leg = nil -- try another point for this leg
+			Mover.legShift += 1
+		end
+	end)
+end
+
+-- Far goals: paths do not reach places that are not loaded yet, and walking straight at them
+-- ends on a wall. So the walk goes entrance by entrance (GuideGates) and ~100 studs at a time.
+local LEG = 110
+local LEG_SHIFTS = { 0, 18, -18, 36, -36 }
+function Mover.nextLeg(root, goal)
+	local here = root.Position
+	local total = flat(goal - here).Magnitude
+	if total <= LEG then
+		Mover.leg = nil
+		return goal
+	end
+	local leg = Mover.leg
+	if leg and flat(leg.goal - goal).Magnitude < 8 and flat(leg.point - here).Magnitude > 12 then
+		return leg.point
+	end
+	local aim, aimDist = goal, total
+	for _, gate in G.guide("GuideGates") do
+		local toGate = flat(gate.pos - here).Magnitude
+		local toGoal = flat(goal - gate.pos).Magnitude
+		if toGate > 14 and toGate < aimDist and toGoal < total - 5 and toGate + toGoal <= total * 1.15 + 15 then
+			aim, aimDist = gate.pos, toGate
+		end
+	end
+	local shift = LEG_SHIFTS[Mover.legShift % #LEG_SHIFTS + 1]
+	local point = aim
+	if aimDist > LEG or shift ~= 0 then
+		local dir = flat(aim - here).Unit
+		local at = here + dir * math.min(aimDist, LEG * 0.9) + Vector3.new(-dir.Z, 0, dir.X) * shift
+		local ground = castSolid(at + Vector3.new(0, 25, 0), Vector3.new(0, -80, 0))
+		point = Vector3.new(at.X, ground and ground.Position.Y + 3 or here.Y, at.Z)
+	end
+	Mover.leg = { goal = goal, point = point }
+	return point
+end
+
+-- Direction around an obstacle: the first clear angle from the straight line (cached 0.2 s).
+local function steer(root, goal)
+	local now = os.clock()
+	if Mover.steerPoint and now - Mover.steerAt < 0.2 then
+		return Mover.steerPoint
+	end
+	Mover.steerAt = now
+	local forward = flat(goal - root.Position)
+	if forward.Magnitude < 0.1 then
+		return goal
+	end
+	forward = forward.Unit
+	-- keep going around on the same side (changing sides each time = stuck in front of the wall)
+	local first = now - Mover.steerSideAt < 3 and Mover.steerSide or (math.random() < 0.5 and 1 or -1)
+	local best = nil
+	for _, side in { first, -first } do
+		for _, degrees in STEER_ANGLES do
+			local dir = CFrame.Angles(0, math.rad(degrees * side), 0):VectorToWorldSpace(forward)
+			local point = root.Position + dir * 8
+			if clearLine(root, point, 4) then
+				if degrees > 0 then
+					Mover.steerSide = side
+					Mover.steerSideAt = now
+				end
+				best = point
+				break
+			end
+		end
+		if best then
+			break
+		end
+	end
+	if best then
+		Mover.steerPoint = best
+		return best
+	end
+	Mover.steerPoint = nil
+	return goal
+end
+
+local function moveTo(humanoid, point)
+	pcall(function()
+		humanoid:MoveTo(point)
+	end)
+end
+
+-- One steering step (called every frame while someone wants to move).
+function Mover.drive()
+	local goal = Mover.goal
+	if not goal then
+		return
+	end
+	local now = os.clock()
+	-- nobody asked for this goal lately (task finished / turned off): stop
+	if now - Mover.wanted > math.max(0.8, Settings.tick * 3 + 0.3) then
+		Mover.stop()
+		return
+	end
+	if now - Mover.lastSteer < 0.05 then
+		return
+	end
+	Mover.lastSteer = now
+	local _, humanoid, root = getCharacter()
+	if not humanoid or not root or humanoid.PlatformStand or humanoid.Sit then
+		return
+	end
+
+	-- progress / stuck detection
+	if not Mover.lastPos or (root.Position - Mover.lastPos).Magnitude > 1 then
+		Mover.lastPos = root.Position
+		Mover.lastMoveAt = now
+		Mover.stuckStage = 0
+	end
+	local stuckFor = now - Mover.lastMoveAt
+	if flat(goal - root.Position).Magnitude < 1.5 then
+		moveTo(humanoid, goal)
+		Mover.lastMoveAt = now
+		Mover.mode = "arrived"
+		return
+	end
+	-- every 3 s: did the walk really advance? (sliding on a wall counts as stuck too)
+	if not Mover.samplePos then
+		Mover.sampleAt, Mover.samplePos = now, root.Position
+	elseif now - Mover.sampleAt >= 3 then
+		local moved = flat(root.Position - Mover.samplePos).Magnitude
+		local normal = humanoid.WalkSpeed * (now - Mover.sampleAt)
+		Mover.sampleAt, Mover.samplePos = now, root.Position
+		if moved < normal * 0.2 and flat(goal - root.Position).Magnitude > 8 then
+			Mover.slowUntil = now + 3.2
+			Mover.noDirectUntil = now + 6
+			Mover.failures += 1
+			Mover.waypoints = nil
+			Mover.leg = nil
+			Mover.steerSide = -Mover.steerSide
+			Mover.steerSideAt = now
+			Mover.requestPath(humanoid, root, Mover.nextLeg(root, goal), true)
+		elseif moved > normal * 0.5 then
+			Mover.failures = 0
+		end
+	end
+	goal = Mover.nextLeg(root, goal)
+	if stuckFor > 0.7 and Mover.stuckStage == 0 then
+		Mover.stuckStage = 1
+		Mover.noDirectUntil = now + 4 -- something the rays do not see: trust the path only
+		jump(humanoid)
+		Mover.waypoints = nil
+		Mover.requestPath(humanoid, root, goal, true)
+	elseif stuckFor > 1.6 and Mover.stuckStage == 1 then
+		Mover.stuckStage = 2
+		Mover.failures += 1
+		local forward = flat(goal - root.Position)
+		forward = forward.Magnitude > 0.1 and forward.Unit or flat(root.CFrame.LookVector).Unit
+		local side = Vector3.new(-forward.Z, 0, forward.X) * (math.random() < 0.5 and -1 or 1)
+		if not clearLine(root, root.Position + side * 6, 3) then
+			side = -side
+		end
+		Mover.sideDir = side
+		Mover.sideUntil = now + 0.8
+	elseif stuckFor > 3 then
+		-- start the unstick cycle again
+		Mover.stuckStage = 0
+		Mover.lastMoveAt = now
+		Mover.lastPos = root.Position
+	end
+	if now < Mover.sideUntil and Mover.sideDir then
+		moveTo(humanoid, root.Position + Mover.sideDir * 6)
+		Mover.mode = "unstick"
+		return
+	end
+
+	local target, mode = nil, nil
+	local wps = Mover.waypoints
+	if wps and Mover.pathGoal and flat(Mover.pathGoal - goal).Magnitude > 8 then
+		-- the goal moved (chasing): keep the old path while a new one is computed
+		Mover.requestPath(humanoid, root, goal)
+	end
+	if wps then
+		while Mover.wpIndex <= #wps and flat(wps[Mover.wpIndex].Position - root.Position).Magnitude < 3 do
+			Mover.wpIndex += 1
+		end
+		if Mover.wpIndex > #wps then
+			Mover.waypoints = nil
+		else
+			local first = wps[Mover.wpIndex]
+			if first.Action == Enum.PathWaypointAction.Jump and flat(first.Position - root.Position).Magnitude < 5 then
+				jump(humanoid)
+			end
+			target = first.Position
+			-- look ahead: the furthest waypoint (max 6) that is in a clear line, same level
+			for i = Mover.wpIndex + 1, now < Mover.noDirectUntil and 0 or math.min(#wps, Mover.wpIndex + 6) do
+				local point = wps[i]
+				if wps[i - 1].Action == Enum.PathWaypointAction.Jump or point.Action == Enum.PathWaypointAction.Jump then
+					break
+				end
+				if math.abs(point.Position.Y - first.Position.Y) > 2.5 or not clearLine(root, point.Position) then
+					break
+				end
+				target = point.Position
+			end
+			mode = "path"
+		end
+	end
+	if not target then
+		if now - Mover.checkAt > 0.2 then
+			Mover.checkAt = now
+			Mover.directClear = now >= Mover.noDirectUntil and clearLine(root, goal, 6)
+		end
+		if Mover.directClear then
+			target, mode = goal, "direct"
+		else
+			Mover.requestPath(humanoid, root, goal)
+			target = steer(root, goal)
+			mode = Mover.pathPending and "computing" or "steer"
+		end
+	end
+
+	-- a low block right ahead (foot blocked, chest clear): hop it
+	local heading = flat(target - root.Position)
+	if heading.Magnitude > 0.5 then
+		local unit = heading.Unit
+		if castSolid(root.Position - Vector3.new(0, 2.2, 0), unit * 3) and not castSolid(root.Position + Vector3.new(0, 1.2, 0), unit * 3) then
+			jump(humanoid)
+		end
+	end
+	moveTo(humanoid, target)
+	Mover.mode = mode
+end
+
+-- Ask to walk to goal (call it every worker tick). Returns (seconds without moving, hopeless).
+function Mover.update(goal)
+	local _, humanoid, root = getCharacter()
+	if not humanoid or not root then
+		Mover.reset()
+		return 0, false
+	end
+	local now = os.clock()
+	if humanoid ~= Mover.humanoid then
+		Mover.humanoid = humanoid
+		Mover.reset()
+	end
+	if not Mover.goal or flat(Mover.goal - goal).Magnitude > 6 or math.abs(Mover.goal.Y - goal.Y) > 8 then
+		-- new destination: drop the old path, keep walking
+		Mover.waypoints = nil
+		Mover.pathGoal = nil
+		Mover.pathGen += 1
+		Mover.failures = 0
+		Mover.stuckStage = 0
+		Mover.checkAt = -99
+		Mover.lastPos = root.Position
+		Mover.lastMoveAt = now
+		Mover.leg = nil
+		Mover.legShift = 0
+		Mover.samplePos = nil
+		Mover.slowUntil = -99
+	end
+	Mover.goal = goal
+	Mover.wanted = now
+	if Mover.mode == "idle" then
+		Mover.mode = "direct"
+		Mover.drive()
+	end
+	local stuckFor = now - Mover.lastMoveAt
+	return stuckFor, Mover.failures >= 3 and (stuckFor > 2 or now < Mover.slowUntil)
+end
+
+track(RunService.Heartbeat:Connect(function()
+	if Mover.goal and isAlive() then
+		local ok, err = pcall(Mover.drive)
+		if not ok then
+			Loops.errors.mover = tostring(err)
+		end
+	end
+end))
+
+-- =====================================================================================
+-- 7. STATS
+-- =====================================================================================
+
+local Stats = {
+	startedAt = os.clock(),
+	startCash = nil,
+	hits = 0,
+	damage = 0,
+	felled = 0,
+	picked = 0,
+	banked = 0,
+	dropped = 0,
+	fed = 0,
+	taken = 0,
+	placed = 0,
+	hatched = 0,
+	sold = 0,
+	soldValue = 0,
+	upgrades = 0,
+	axes = 0,
+	quests = 0,
+	claims = 0,
+	knocked = 0,
+	swings = 0,
+}
+
+-- =====================================================================================
+-- 8. WORKER (one owner for walking, the axe and the prompts: tasks never fight)
+-- =====================================================================================
+
+local Worker = {
+	job = "idle",
+	status = L("Idle", "Parado", "Inactivo"),
+	issue = nil,
+	cool = {},
+	setAutoSwing = false,
+	lastSwing = -99,
+	lastActivate = -99,
+}
+
+local Farm = {
+	tree = nil,
+	treeHealth = nil,
+	treeHealthAt = 0,
+	treeSince = 0,
+	fruitWait = nil,
+	fruit = nil,
+	fruitTries = 0,
+	blacklist = {},
+	fruitBlacklist = setmetatable({}, { __mode = "k" }),
+	patrol = nil,
+	lower = nil,
+	trackedRows = nil,
+	stand = nil, -- where to stand to cut the current tree
+	far = nil, -- tree of the published list that is not loaded yet
+	spots = {}, -- blacklisted positions (published trees / fruit without a model)
+}
+
+local function spotKey(pos)
+	return string.format("%d:%d", math.floor(pos.X + 0.5), math.floor(pos.Z + 0.5))
+end
+
+local function spotBlocked(pos)
+	return (Farm.spots[spotKey(pos)] or 0) > os.clock()
+end
+
+local function blockSpot(pos, seconds)
+	local now = os.clock()
+	for key, untilAt in Farm.spots do
+		if untilAt < now then
+			Farm.spots[key] = nil
+		end
+	end
+	Farm.spots[spotKey(pos)] = now + seconds
+end
+
+local function setStatus(text)
+	Worker.status = text
+end
+
+local function cooling(name)
+	return (Worker.cool[name] or 0) > os.clock()
+end
+
+local function coolDown(name, seconds)
+	Worker.cool[name] = os.clock() + seconds
+end
+
+local function stopAutoSwing()
+	if Worker.setAutoSwing then
+		Worker.setAutoSwing = false
+		if LocalPlayer:GetAttribute("AutoSwing") == true then
+			LocalPlayer:SetAttribute("AutoSwing", nil)
+		end
+	end
+end
+
+-- Reaches a point in (or near) your base on foot (MoveTo only): leaves the tree zone, then walks.
+local function goNear(root, point, within)
+	if flat(point - root.Position).Magnitude <= within and math.abs(point.Y - root.Position.Y) < 10 then
+		Mover.stop()
+		return true
+	end
+	if G.isPvP(root.Position) then
+		local home = G.homePoint()
+		if home then
+			Mover.update(home)
+			return false
+		end
+	end
+	local _, hopeless = Mover.update(point)
+	if hopeless then
+		Worker.issue = L("Cannot reach the target (no path).", "Não consigo chegar ao alvo (sem caminho).", "No puedo llegar al objetivo (sin camino).")
+	end
+	return false
+end
+
+-- 8.1 Farm -----------------------------------------------------------------------------
+
+local function allowedZone(zone)
+	if not zone or zone <= 0 or not G.zoneOpen(zone) then
+		return false
+	end
+	if Settings.zoneMode == "Best unlocked zone" then
+		return zone == G.bestOpenZone()
+	end
+	local info = G.zoneInfo(zone)
+	local name = info and info.Name or FALLBACK_ZONES[zone]
+	return name ~= nil and table.find(Settings.zones, name) ~= nil
+end
+
+-- Highest zone the farm is set to use (best open zone, or the highest chosen one).
+function Farm.topZone()
+	if Settings.zoneMode == "Best unlocked zone" then
+		return G.bestOpenZone()
+	end
+	local top = 0
+	for i, name in G.zoneNames() do
+		if table.find(Settings.zones, name) and G.zoneOpen(i) then
+			top = i
+		end
+	end
+	return top
+end
+
+-- Lower zone used while your zones are empty ("Farm a lower zone").
+function Farm.fallbackZone(zone)
+	return Settings.emptyZone == "Farm a lower zone" and zone ~= nil and zone > 0 and zone < Farm.topZone() and G.zoneOpen(zone) and not allowedZone(zone)
+end
+
+-- Chosen mutation? (nothing chosen = any mutation). Mixed ones count if one part is chosen.
+function Farm.mutationOk(mutation)
+	local parts = G.mutationParts(mutation)
+	if #parts == 0 then
+		return false
+	end
+	if #Settings.mutations == 0 then
+		return true
+	end
+	for _, name in parts do
+		if table.find(Settings.mutations, name) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Tree the mutation filter wants: chosen mutation, in your zones (or any open zone).
+function Farm.wantedMutant(zone, mutation)
+	if not Farm.mutationOk(mutation) then
+		return false
+	end
+	return allowedZone(zone) or (Settings.mutAllZones and zone ~= nil and zone > 0 and G.zoneOpen(zone))
+end
+
+-- accept(zone, mutation)
+function Farm.nearest(root, accept)
+	local now = os.clock()
+	local best, bestDist = nil, math.huge
+	for _, tree in G.trees() do
+		if accept(tree.zone, tree.mutation) and (Farm.blacklist[tree.model] or 0) < now then
+			local d = flat(tree.pos - root.Position).Magnitude
+			if d < bestDist then
+				best, bestDist = tree, d
+			end
+		end
+	end
+	return best
+end
+
+-- Nearest published tree that is not loaded here yet (you walk there and it loads).
+function Farm.farTree(root, accept)
+	local rows = G.guide("GuideTrees")
+	if #rows == 0 then
+		return nil
+	end
+	local loaded = {}
+	for _, model in CollectionService:GetTagged("FruitTree") do
+		if model:IsA("Model") and model.Parent then
+			table.insert(loaded, { pos = model:GetPivot().Position, standing = model:GetAttribute("State") == "Standing" })
+		end
+	end
+	local best, bestDist = nil, math.huge
+	for _, row in rows do
+		if accept(row.zone, row.mutation) and not spotBlocked(row.pos) then
+			local d = flat(row.pos - root.Position).Magnitude
+			if d < bestDist then
+				local known = false
+				for _, entry in loaded do
+					if flat(entry.pos - row.pos).Magnitude < 4 then
+						known = true -- loaded: its own attributes already decided
+						if not entry.standing then
+							blockSpot(row.pos, 60) -- felled: do not walk back to it once it unloads
+						end
+						break
+					end
+				end
+				if not known then
+					best, bestDist = row, d
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- The tree being cut stays the target while this is true.
+function Farm.stillWanted(tree)
+	local zone = tree.zone
+	if Settings.mutOnly then
+		if Farm.wantedMutant(zone, tree.model:GetAttribute("Mutation")) then
+			return true
+		end
+		if Settings.mutMissing == "Wait for one" then
+			return false
+		end
+	end
+	return allowedZone(zone) or Farm.fallbackZone(zone)
+end
+
+-- Mutated tree (chosen mutations, none chosen = any) in the zones of the farm: goes first.
+function Farm.firstMutant(zone, mutation)
+	return Farm.mutationOk(mutation) and allowedZone(zone)
+end
+
+-- Returns a loaded tree; or nil with Farm.far set when the right tree is still far away.
+function Farm.pickTree(root)
+	local now = os.clock()
+	local current = Farm.tree
+	Farm.far = nil
+	local best = nil
+	local function try(accept)
+		best = Farm.nearest(root, accept)
+		if not best then
+			Farm.far = Farm.farTree(root, accept)
+		end
+		return best ~= nil or Farm.far ~= nil
+	end
+	local found = false
+	local keep = current and current.model.Parent and current.model:GetAttribute("State") == "Standing"
+		and (Farm.blacklist[current.model] or 0) < now and Farm.stillWanted(current)
+	local seeksMutant = Settings.mutOnly or Settings.mutFirst
+	if keep and (not seeksMutant or Farm.mutationOk(current.model:GetAttribute("Mutation"))) then
+		return current
+	end
+	-- a normal tree is left as soon as a mutated one shows up
+	if seeksMutant then
+		found = try(Farm.firstMutant)
+		if not found and Settings.mutOnly then
+			found = try(Farm.wantedMutant)
+		end
+	end
+	if not found and keep then
+		return current
+	end
+	Farm.lower = nil
+	if not found and not (Settings.mutOnly and Settings.mutMissing == "Wait for one") then
+		found = try(allowedZone)
+		if not found and Settings.emptyZone == "Farm a lower zone" then
+			-- the zone just below first (best fruit), going down
+			for zone = Farm.topZone() - 1, 1, -1 do
+				if not allowedZone(zone) and G.zoneOpen(zone) then
+					if try(function(z)
+						return z == zone
+					end) then
+						Farm.lower = zone
+						break
+					end
+				end
+			end
+		end
+	end
+	if best and best ~= current then
+		Farm.treeHealth = best.health
+		Farm.treeHealthAt = now
+		Farm.treeSince = now
+	end
+	Farm.tree = best
+	return best
+end
+
+-- The game's swing hits the tree closest to you: is that this tree?
+function Farm.isClosest(tree, root)
+	local dist = flat(tree.pos - root.Position).Magnitude
+	for _, other in G.trees() do
+		if other.model ~= tree.model and flat(other.pos - root.Position).Magnitude < dist then
+			return false
+		end
+	end
+	return true
+end
+
+-- One fixed place to stand and cut the tree. It is chosen once and kept: choosing it again at
+-- every step made the character run from side to side between two trees.
+-- clean = true: from there this tree is the closest one (needed for a mutated tree).
+local STAND_RADII = { 5.5, 4, 7 }
+function Farm.standFor(tree, root, needClean)
+	local stand = Farm.stand
+	if stand and stand.model == tree.model and stand.point then
+		return stand
+	end
+	if not stand or stand.model ~= tree.model then
+		stand = { model = tree.model, bad = {}, tries = 0, ready = false, point = nil, clean = false, key = nil }
+		Farm.stand = stand
+	end
+	local others = {}
+	if needClean then
+		for _, other in G.trees() do
+			if other.model ~= tree.model and flat(other.pos - tree.pos).Magnitude < 24 then
+				table.insert(others, other.pos)
+			end
+		end
+	end
+	local away = flat(root.Position - tree.pos)
+	local base = away.Magnitude > 0.1 and math.atan2(away.Z, away.X) or 0
+	local best, bestScore = nil, math.huge
+	for _, radius in STAND_RADII do
+		for step = 0, 11 do
+			local key = radius .. ":" .. step
+			if not stand.bad[key] then
+				local angle = base + step * math.pi / 6
+				local flatPoint = tree.pos + Vector3.new(math.cos(angle), 0, math.sin(angle)) * radius
+				local point = Vector3.new(flatPoint.X, root.Position.Y, flatPoint.Z)
+				local margin = 99
+				for _, pos in others do
+					margin = math.min(margin, flat(pos - point).Magnitude - radius)
+				end
+				local clean = margin >= 1.5
+				-- near you, clean first; if no place is clean, the one furthest from the others
+				local score = flat(point - root.Position).Magnitude + (clean and 0 or 1000 - margin * 10)
+				if score < bestScore and hasGround(point) then
+					best, bestScore = { point = point, clean = clean, key = key, angle = step }, score
+				end
+			end
+		end
+	end
+	if best then
+		stand.point, stand.clean, stand.key, stand.step = best.point, best.clean, best.key, best.angle
+	end
+	return stand
+end
+
+-- That place cannot be reached: try another side. false = every try failed.
+function Farm.nextStand(stand)
+	stand.tries += 1
+	for _, radius in STAND_RADII do
+		for off = -1, 1 do
+			stand.bad[radius .. ":" .. ((stand.step or 0) + off) % 12] = true
+		end
+	end
+	stand.point = nil
+	return stand.tries < 4
+end
+
+function Farm.swing(tree, root)
+	local now = os.clock()
+	local axe = G.axe()
+	if not axe then
+		Worker.issue = L("No axe found in your inventory.", "Nenhum machado no inventário.", "No hay hacha en el inventario.")
+		return
+	end
+	G.equip(axe)
+	local mode = Settings.swingMode
+	if mode == "Game Auto Swing" then
+		-- The game's own Auto Swing button only sets this attribute; the game then swings
+		-- (TreeChop) at the tree in reach with its own cooldown.
+		if LocalPlayer:GetAttribute("AutoSwing") ~= true then
+			LocalPlayer:SetAttribute("AutoSwing", true)
+		end
+		Worker.setAutoSwing = true
+	else
+		stopAutoSwing()
+		local Trees = G.mod("Trees")
+		local cooldown = (type(Trees) == "table" and tonumber(Trees.HitCooldown) or 0.35) + 0.05
+		if now - Worker.lastSwing >= cooldown then
+			Worker.lastSwing = now
+			-- no CFrame changes: the game's own swing() turns the character to the trunk
+			-- the game's own swing() sends TreeChop only with a tree in its reach
+			pcall(function()
+				axe:Activate()
+			end)
+		end
+	end
+	-- A tree whose health does not move in 8 s (someone else's, blocked...) is skipped 30 s.
+	local health = tonumber(tree.model:GetAttribute("Health")) or 0
+	local _, _, root2 = getCharacter()
+	if Farm.treeHealth == nil or health ~= Farm.treeHealth or (root2 and not Farm.isClosest(tree, root2)) then
+		-- (a normal tree in front takes the hits first: the wanted one is not at fault)
+		Farm.treeHealth = health
+		Farm.treeHealthAt = now
+	elseif now - Farm.treeHealthAt > 8 then
+		Farm.blacklist[tree.model] = now + 30
+		G.note("Tree skipped (no damage in 8 s): " .. tree.model.Name)
+		Farm.tree = nil
+		stopAutoSwing()
+	end
+end
+
+-- When each published fruit was first seen (fruit disappears after ~45 s).
+Farm.seen = {}
+Farm.zoneSeen = {}
+function Farm.trackLoose()
+	local now = os.clock()
+	local rows = G.guide("GuideGroundFruits")
+	if rows ~= Farm.trackedRows then
+		Farm.trackedRows = rows
+		local seen = {}
+		for _, row in rows do
+			local key = spotKey(row.pos)
+			seen[key] = Farm.seen[key] or now
+		end
+		Farm.seen = seen
+	end
+	for _, row in rows do
+		Farm.zoneSeen[row.zone] = now
+	end
+end
+
+-- May the worker go for this loose fruit? Returns ok, reason ("force", "event", "range",
+-- "filter", "time" = it would disappear first, "curtain" = no time to go and come back).
+function Farm.looseOk(root, pos, zone, name, mutation, dropAt)
+	if not Settings.anyFruit then
+		return false, "off"
+	elseif G.isEventFruit(name) then
+		return false, "event"
+	end
+	zone = zone or 0
+	if zone > 0 and not G.zoneOpen(zone) then
+		return false, "force" -- same rule as the game's own quest guide
+	end
+	local d = flat(pos - root.Position).Magnitude
+	if Settings.farm and d > Settings.looseRange and zone < math.max(Farm.topZone(), 1) then
+		return false, "range" -- Auto Chop does not cross the forest for fruit of a lower zone
+	end
+	if Settings.looseFilter and not Farm.mutationOk(mutation) then
+		return false, "filter"
+	end
+	local _, humanoid = getCharacter()
+	local speed = math.max(humanoid and humanoid.WalkSpeed or 16, 8)
+	local seenAt = Farm.seen[spotKey(pos)]
+	local age = dropAt and serverNow() - dropAt or (seenAt and os.clock() - seenAt) or 0
+	if age >= G.fruitSeconds() then
+		age = 0 -- still there: its clock was wrong, so do not give up on it
+	end
+	if d > 60 and d / speed + 1 > G.fruitSeconds() - age then
+		return false, "time"
+	end
+	if zone > 0 and Settings.avoidCurtain then
+		local closesIn = G.curtain().closesIn
+		local home = G.homePoint()
+		local back = home and flat(home - pos).Magnitude / (speed * 0.9) or 0 -- you carry it slower
+		if closesIn and d / speed + 0.5 + back + 3 > closesIn then
+			return false, "curtain"
+		end
+	end
+	return true
+end
+
+-- Smaller = better. Fruit of a later zone is worth many times more than one nearby.
+function Farm.looseScore(root, pos, zone, giant)
+	local score = flat(pos - root.Position).Magnitude - (giant or 0) * 0.05
+	if Settings.looseOrder == "Best zone first" then
+		score -= (zone or 0) * 10000
+	end
+	return score
+end
+
+-- Where to wait for loose fruit: the best open zone that had fruit in the last 2 minutes
+-- (else the best open one). Fruit lasts 45 s, too little to reach the last zones from home.
+function Farm.waitPoint(root)
+	local now = os.clock()
+	local zone = nil
+	for index, at in Farm.zoneSeen do
+		if index > 0 and now - at < 120 and G.zoneOpen(index) and (not zone or index > zone) then
+			zone = index
+		end
+	end
+	zone = zone or G.bestOpenZone()
+	for _, entry in G.zoneGrounds() do
+		if entry.zone == zone then
+			if G.zoneAt(root.Position) == zone then
+				return nil, zone -- already there
+			end
+			local center = entry.ground.Position
+			return Vector3.new(center.X, center.Y + entry.ground.Size.Y / 2 + 3, center.Z), zone
+		end
+	end
+	return G.gate(zone), zone
+end
+
+-- Fruit to pick up now: first the one from the tree you felled, then the nearest loose one
+-- (loaded models, and the published list for the ones still far away).
+function Farm.findFruit(root, ownOnly, previous)
+	local best, bestScore = nil, math.huge
+	-- the loose fruit you are already going to is kept while it is there (only fruit of a better
+	-- zone replaces it), so the walk does not turn back halfway
+	local function loose(pos, zone, giant, ...)
+		local same = previous ~= nil and previous.loose and flat(previous.pos - pos).Magnitude < 3
+		local ok, reason = Farm.looseOk(root, pos, zone, ...)
+		if not ok and not (same and reason == "time") then
+			return nil
+		end
+		return Farm.looseScore(root, pos, zone, giant) - (same and 5000 or 0)
+	end
+	local wait = Settings.collect and Farm.fruitWait or nil
+	local loaded = {}
+	local rows = Settings.anyFruit and not ownOnly and G.guide("GuideGroundFruits") or {}
+	for _, fruit in G.groundFruits() do
+		local pos = G.promptPos(fruit.prompt, fruit.model) or fruit.model:GetPivot().Position
+		local pivot = fruit.model:GetPivot().Position
+		table.insert(loaded, pivot)
+		if (Farm.fruitBlacklist[fruit.model] or 0) < os.clock() and fruit.prompt.Enabled then
+			local own = Settings.collect and fruit.onlyFor == LocalPlayer.UserId
+			if wait then
+				local from = fruit.model:GetAttribute("DropFrom")
+				local at = tonumber(fruit.model:GetAttribute("DropAt"))
+				-- the game's own rule: dropped after the fall, from up to 40 studs of the tree
+				-- (the trees of the last zones are bigger and throw the fruit further)
+				if typeof(from) == "Vector3" and at then
+					own = own or (at >= wait.server - 2 and flat(from - wait.pos).Magnitude < 40)
+				elseif flat(pos - wait.pos).Magnitude < 22 then
+					own = true
+				end
+			end
+			local ok = own
+			local zone = G.zoneAt(pos)
+			local giant = tonumber(fruit.model:GetAttribute("Giant")) or 0
+			local score = own and flat(pos - root.Position).Magnitude - 1e7 or nil
+			if not ok and Settings.anyFruit and not ownOnly then
+				local name, mutation = fruit.model:GetAttribute("Fruit"), fruit.model:GetAttribute("Mutation")
+				if name == nil or mutation == nil then
+					for _, row in rows do
+						if flat(row.pos - pivot).Magnitude < 3 then
+							name, mutation = name or row.fruit, mutation or row.mutation
+							break
+						end
+					end
+				end
+				score = loose(pos, zone, giant, name, mutation, tonumber(fruit.model:GetAttribute("DropAt")))
+				ok = score ~= nil
+			end
+			if ok and score then
+				if score < bestScore then
+					best, bestScore = { model = fruit.model, prompt = fruit.prompt, pos = pos, loose = not own }, score
+				end
+			end
+		end
+	end
+	for _, row in rows do
+		local score = not spotBlocked(row.pos) and loose(row.pos, row.zone, row.giant, row.fruit, row.mutation) or nil
+		if score then
+			local known = false
+			for _, pos in loaded do
+				if flat(pos - row.pos).Magnitude < 3 then
+					known = true
+					break
+				end
+			end
+			if not known and score < bestScore then
+				best, bestScore = { pos = row.pos, loose = true }, score
+			end
+		end
+	end
+	return best
+end
+
+function Farm.skipFruit(fruit, seconds, why)
+	if fruit.model then
+		Farm.fruitBlacklist[fruit.model] = os.clock() + seconds
+	end
+	blockSpot(fruit.pos, seconds)
+	Farm.fruit = nil
+	Farm.fruitTries = 0
+	G.note("Fruit skipped (" .. why .. ")")
+end
+
+function Farm.pickup(fruit, root)
+	if fruit.model then
+		-- the drop animation moves the model: always use where it is now
+		fruit.pos = G.promptPos(fruit.prompt, fruit.model) or fruit.pos
+	end
+	local dist = flat(fruit.pos - root.Position).Magnitude
+	if not fruit.model then
+		if dist < 12 then
+			Farm.skipFruit(fruit, 60, "already gone") -- ground fruit lasts 45 s
+			return
+		end
+		local _, hopeless = Mover.update(fruit.pos + Vector3.new(0, 2, 0))
+		setStatus(Lx(L("Walking to a loose fruit: ", "Indo até uma fruta solta: ", "Yendo a una fruta suelta: "), math.floor(dist) .. " studs"))
+		if hopeless then
+			Farm.skipFruit(fruit, 30, "no path")
+		end
+		return
+	end
+	-- big fruit: the prompt can be high up, so stand closer to stay inside its range
+	local range = (tonumber(fruit.prompt.MaxActivationDistance) or 10) - 1.2
+	local up = fruit.pos.Y - root.Position.Y
+	local within = math.clamp(math.sqrt(math.max(range * range - up * up, 4)), 2, 5)
+	if dist > within then
+		local _, hopeless = Mover.update(fruit.pos)
+		setStatus(fruit.loose and L("Walking to a loose fruit", "Indo até uma fruta solta", "Yendo a una fruta suelta") or L("Walking to the fruit", "Indo até a fruta", "Yendo a la fruta"))
+		if hopeless then
+			Farm.skipFruit(fruit, 30, "no path")
+		end
+		return
+	end
+	Mover.stop()
+	setStatus(L("Picking up the fruit", "Pegando a fruta", "Recogiendo la fruta"))
+	local sent = G.firePrompt(fruit.prompt, Settings.promptMode)
+	local t0 = os.clock()
+	while os.clock() - t0 < (sent and 1.5 or 0.3) and G.carried() == nil and fruit.model.Parent do
+		task.wait(0.1)
+	end
+	if G.carried() ~= nil then
+		Stats.picked += 1
+		Farm.fruitWait = nil
+		Farm.fruit = nil
+		Farm.fruitTries = 0
+		G.note("Fruit picked up: " .. tostring(G.carried()))
+	else
+		Farm.fruitTries += 1
+		if Farm.fruitTries >= 3 then
+			Farm.skipFruit(fruit, 20, sent and "prompt did not work 3x" or "prompt out of range")
+		end
+	end
+end
+
+-- Carries the fruit out of the tree zone (it becomes a Fruit tool when you leave it).
+function Farm.bank(root)
+	stopAutoSwing()
+	local home = G.homePoint()
+	if not home then
+		Worker.issue = L("Forest curtain not found (home point).", "Cortina da floresta não encontrada.", "Cortina del bosque no encontrada.")
+		return
+	end
+	setStatus(Lx(L("Carrying the fruit home: ", "Levando a fruta para casa: ", "Llevando la fruta a casa: "), tostring(G.carried())))
+	local axe = G.held()
+	if axe and CollectionService:HasTag(axe, "EggGameAxe") then
+		G.unequip()
+	end
+	Mover.update(home)
+end
+
+-- Random walk point inside an allowed zone ground (used while every tree is felled).
+function Farm.patrolPoint(root)
+	local now = os.clock()
+	local current = Farm.patrol
+	if current and now < current.untilAt and flat(current.point - root.Position).Magnitude > 5 and allowedZone(current.zone) then
+		return current.point
+	end
+	local choices = {}
+	local here = G.zoneAt(root.Position)
+	for _, entry in G.zoneGrounds() do
+		if allowedZone(entry.zone) then
+			table.insert(choices, entry)
+			if entry.zone == here then
+				choices = { entry } -- stay in the zone you are already in
+				break
+			end
+		end
+	end
+	local entry = choices[math.random(1, math.max(#choices, 1))]
+	if not entry then
+		return nil
+	end
+	local ground = entry.ground
+	for _ = 1, 8 do
+		local rel = Vector3.new((math.random() - 0.5) * ground.Size.X * 0.6, ground.Size.Y / 2 + 3, (math.random() - 0.5) * ground.Size.Z * 0.6)
+		local point = ground.CFrame:PointToWorldSpace(rel)
+		if hasGround(point) and flat(point - root.Position).Magnitude > 12 then
+			Farm.patrol = { point = point, zone = entry.zone, untilAt = now + 15 }
+			return point
+		end
+	end
+	return nil
+end
+
+function Farm.tick(root)
+	local now = os.clock()
+	if G.carried() ~= nil then
+		Farm.bank(root)
+		return true
+	end
+	local inPvP = G.isPvP(root.Position)
+	local fruits = #G.inventory().Fruits
+	if fruits >= G.invMax("Fruits") then
+		stopAutoSwing()
+		setStatus(L("Fruit inventory full: farm paused", "Inventário de frutas cheio: farm pausado", "Inventario de frutas lleno: farm pausado"))
+		return false
+	end
+	local curtain = G.curtain()
+	if Settings.avoidCurtain and curtain.closed then
+		stopAutoSwing()
+		if inPvP then
+			local home = G.homePoint()
+			if home then
+				Mover.update(home)
+			end
+			setStatus(L("Curtain closed: leaving the trees", "Cortina fechada: saindo das árvores", "Cortina cerrada: saliendo"))
+			return true
+		end
+		setStatus(Lx(L("Curtain closed: trees back in ", "Cortina fechada: árvores voltam em ", "Cortina cerrada: vuelven en "), clock(curtain.opensIn or 0)))
+		return false
+	end
+
+	-- 1) fruit from the tree we felled (or any, if allowed)
+	if Settings.collect or Settings.anyFruit then
+		if Farm.fruitWait and (not Settings.collect or now - Farm.fruitWait.at > 6) then
+			Farm.fruitWait = nil
+		end
+		-- a mutated tree waiting goes before loose fruit (the fruit of your own trees never waits)
+		local ownOnly = false
+		if Settings.farm and Settings.anyFruit and (Settings.mutFirst or Settings.mutOnly) then
+			local tree = Farm.pickTree(root)
+			local mutation = tree and tree.model:GetAttribute("Mutation") or not tree and Farm.far and Farm.far.mutation
+			ownOnly = Farm.mutationOk(mutation)
+			if ownOnly and Farm.fruit and Farm.fruit.loose then
+				Farm.fruit = nil
+			end
+		end
+		-- a far fruit (no model yet) is searched again every step: it may load, or be gone
+		local fruit = Farm.fruit
+		if not fruit or not fruit.model or not fruit.model.Parent or not fruit.prompt.Parent or (fruit.loose and (Farm.fruitWait or not Settings.anyFruit)) then
+			Farm.fruit = Farm.findFruit(root, ownOnly, fruit)
+			if not fruit or not Farm.fruit or fruit.model ~= Farm.fruit.model then
+				Farm.fruitTries = 0
+			end
+		end
+		if Farm.fruit then
+			stopAutoSwing()
+			Farm.pickup(Farm.fruit, root)
+			return true
+		end
+		if Farm.fruitWait then
+			stopAutoSwing() -- or it goes on hitting the next tree, chosen or not
+			setStatus(L("Waiting for the fruit to drop", "Esperando a fruta cair", "Esperando que caiga la fruta"))
+			Mover.stop()
+			return true
+		end
+	end
+
+	-- only "loose fruit" is on: wait in safety for the next one
+	if not Settings.farm then
+		stopAutoSwing()
+		setStatus(L("Waiting for loose fruit", "Esperando frutas soltas", "Esperando frutas sueltas"))
+		if Settings.looseWait and not Settings.train then
+			local point, zone = Farm.waitPoint(root)
+			setStatus(Lx(L("Waiting for loose fruit in zone ", "Esperando frutas soltas na zona ", "Esperando frutas sueltas en la zona "), tostring(zone)))
+			if point then
+				Mover.update(point)
+			elseif Mover.goal then
+				Mover.stop()
+			end
+			return true
+		end
+		local home = inPvP and G.homePoint()
+		if home then
+			Mover.update(home)
+			return true
+		end
+		if Mover.goal then
+			Mover.stop()
+		end
+		return false
+	end
+
+	-- 2) a tree
+	local tree = Farm.pickTree(root)
+	local far = Farm.far
+	if not tree and far then
+		stopAutoSwing()
+		local farDist = flat(far.pos - root.Position).Magnitude
+		if farDist < 25 then
+			blockSpot(far.pos, 20) -- you are there and no tree loaded: the list was old
+		else
+			local _, hopeless = Mover.update(far.pos + Vector3.new(0, 3, 0))
+			if hopeless then
+				blockSpot(far.pos, 30)
+			end
+		end
+		local parts = G.mutationParts(far.mutation)
+		setStatus(Lx(L("Walking to a far tree: zone ", "Indo até uma árvore distante: zona ", "Yendo a un árbol lejano: zona "), tostring(far.zone) .. (#parts > 0 and (" · " .. table.concat(parts, " + ")) or "") .. " (" .. math.floor(farDist) .. " studs)"))
+		return true
+	end
+	if not tree then
+		stopAutoSwing()
+		setStatus(L("No standing tree in the chosen zones", "Nenhuma árvore de pé nas zonas escolhidas", "Ningún árbol en pie en las zonas"))
+		-- "Wait for new trees" (or lower zones empty too): Auto Train "When idle" uses this wait; otherwise keep walking around the zone
+		if Settings.train and Settings.trainMode == "When idle" then
+			Mover.stop()
+			return false
+		end
+		local point = Farm.patrolPoint(root)
+		if point then
+			Mover.update(point)
+			local curtain = G.curtain()
+			if Settings.mutOnly and Settings.mutMissing == "Wait for one" then
+				setStatus(Lx(L("No tree with a chosen mutation. New trees in ", "Nenhuma árvore com a mutação escolhida. Novas árvores em ", "Ningún árbol con la mutación elegida. Nuevos árboles en "), clock(curtain.closesIn or curtain.opensIn or 0)))
+				return true
+			end
+			setStatus(Lx(L("No standing tree: walking around the zone. New trees in ", "Sem árvores de pé: andando pela zona. Novas árvores em ", "Sin árboles en pie: caminando por la zona. Nuevos árboles en "), clock(curtain.closesIn or curtain.opensIn or 0)))
+			return true
+		end
+		Mover.stop()
+		return false
+	end
+	local dist = flat(tree.pos - root.Position).Magnitude
+	local Trees = G.mod("Trees")
+	local reach = (type(Trees) == "table" and tonumber(Trees.Reach) or 12) - 3.5
+	local mutated = #G.mutationParts(tree.model:GetAttribute("Mutation")) > 0
+	local stand = Farm.stand
+	if not stand or stand.model ~= tree.model then
+		stand = Farm.standFor(tree, root, mutated)
+	end
+	if dist > reach + 1 then
+		stand.ready = false
+	elseif dist <= reach and (not mutated or Farm.isClosest(tree, root)) then
+		stand.ready = true
+	elseif stand.point and flat(stand.point - root.Position).Magnitude < 1.8 then
+		stand.ready = true -- best place there is: cut from here, even if a normal tree falls first
+	end
+	if not stand.ready then
+		stopAutoSwing()
+		stand = Farm.standFor(tree, root, mutated)
+		local hopeless = stand.point == nil
+		if stand.point then
+			_, hopeless = Mover.update(stand.point)
+		end
+		if hopeless then
+			Mover.reset()
+			if not stand.point or not Farm.nextStand(stand) then
+				Farm.blacklist[tree.model] = now + 20
+				Farm.stand = nil
+				Farm.tree = nil
+				G.note("Tree skipped (no way to it): " .. tree.model.Name)
+			end
+		end
+		local parts = G.mutationParts(tree.model:GetAttribute("Mutation"))
+		setStatus(Lx(L("Walking to a tree (zone ", "Indo até uma árvore (zona ", "Yendo a un árbol (zona "), tostring(tree.zone) .. (#parts > 0 and (" · " .. table.concat(parts, " + ")) or "") .. ")"))
+		return true
+	end
+	Mover.stop()
+	setStatus(Lx(L("Chopping: ", "Cortando: ", "Talando: "), fmt(tree.model:GetAttribute("Health")) .. " / " .. fmt(tree.max)))
+	Farm.swing(tree, root)
+	-- felled?
+	if tree.model:GetAttribute("State") ~= "Standing" or not tree.model.Parent then
+		Farm.fruitWait = { pos = tree.pos, at = now, server = serverNow() }
+		Farm.tree = nil
+		stopAutoSwing()
+	end
+	return true
+end
+
+-- 8.2a Mounts (EggGame.Mounts + Remotes.MountShop, same calls as the Mount Shop stall)
+
+local Mount = {}
+
+function Mount.owned()
+	local set = {}
+	local text = LocalPlayer:GetAttribute("MountsOwned")
+	if typeof(text) == "string" then
+		for key in string.gmatch(text, "[^,]+") do
+			set[key] = true
+		end
+	end
+	return set
+end
+
+function Mount.equipped()
+	local key = LocalPlayer:GetAttribute("EquippedMount")
+	return typeof(key) == "string" and key or ""
+end
+
+function Mount.info(key)
+	local Mounts = G.mod("Mounts")
+	return type(Mounts) == "table" and type(Mounts.byKey) == "table" and Mounts.byKey[key] or nil
+end
+
+function Mount.name(key)
+	local info = Mount.info(key)
+	return info and tostring(info.DisplayName or key) or tostring(key)
+end
+
+function Mount.bonus(key)
+	local info = Mount.info(key)
+	return info and tonumber(info.Bonus) or 1
+end
+
+-- Keys on sale now and when the stall changes (stall attrs OnSale / NextChangeAt, else the module).
+function Mount.onSale()
+	local now = serverNow()
+	local lobby = workspace:FindFirstChild("Lobby")
+	for _, holder in { lobby and lobby:FindFirstChild("MountShop"), G.remote("MountShop") } do
+		if holder then
+			local text, nextAt = holder:GetAttribute("OnSale"), holder:GetAttribute("NextChangeAt")
+			if typeof(text) == "string" and typeof(nextAt) == "number" and now < nextAt then
+				local list = {}
+				for key in string.gmatch(text, "[^,]+") do
+					if Mount.info(key) then
+						table.insert(list, key)
+					end
+				end
+				if #list > 0 then
+					return list, nextAt
+				end
+			end
+		end
+	end
+	local Mounts = G.mod("Mounts")
+	if type(Mounts) == "table" and type(Mounts.currentShopSet) == "function" then
+		local ok, list, nextAt = pcall(Mounts.currentShopSet, now)
+		if ok and type(list) == "table" then
+			return list, nextAt
+		end
+	end
+	return {}, nil
+end
+
+function Mount.bestOwned()
+	local best, bonus = nil, 0
+	for key in Mount.owned() do
+		if Mount.info(key) and Mount.bonus(key) > bonus then
+			best, bonus = key, Mount.bonus(key)
+		end
+	end
+	return best, bonus
+end
+
+-- Best mount on sale you do not own, better than your best one, that your cash covers.
+function Mount.buyTarget()
+	local owned = Mount.owned()
+	local _, ownedBonus = Mount.bestOwned()
+	local cash = G.cash() - Settings.keepCash
+	local best, bestBonus = nil, ownedBonus
+	for _, key in Mount.onSale() do
+		local info = Mount.info(key)
+		local price = info and tonumber(info.Price)
+		if info and not owned[key] and price and price <= cash and Mount.bonus(key) > bestBonus then
+			best, bestBonus = key, Mount.bonus(key)
+		end
+	end
+	return best
+end
+
+function Mount.pad()
+	local lobby = workspace:FindFirstChild("Lobby")
+	local stall = lobby and lobby:FindFirstChild("MountShop")
+	local pad = stall and stall:GetAttribute("Pad")
+	if typeof(pad) == "Vector3" then
+		return pad
+	end
+	if stall and stall:IsA("Model") then
+		return stall:GetPivot().Position
+	end
+	return nil
+end
+
+-- Axe Shop (Lobby.AxeShop): the game opens it only on its pad, so the buy is sent there.
+local Axe = {}
+
+function Axe.target()
+	local Config = G.mod("Config")
+	local list = type(Config) == "table" and type(Config.Axes) == "table" and Config.Axes.List
+	if type(list) ~= "table" then
+		return nil
+	end
+	local level = math.floor(G.num("AxeLevel"))
+	local nextAxe = list[level + 1]
+	if not nextAxe or G.num("TimePoints") < (tonumber(nextAxe.Price) or math.huge) then
+		return nil
+	end
+	return level, nextAxe
+end
+
+function Axe.pad()
+	local lobby = workspace:FindFirstChild("Lobby")
+	local stall = lobby and lobby:FindFirstChild("AxeShop")
+	if not stall then
+		return nil
+	end
+	local pad = stall:GetAttribute("Pad")
+	if typeof(pad) == "Vector3" then
+		return pad
+	end
+	local part = stall:FindFirstChild("Pad")
+	if part and part:IsA("BasePart") then
+		return part.Position
+	end
+	return stall:IsA("Model") and stall:GetPivot().Position or nil
+end
+
+-- Trail Shop (workspace.TrailShop, attr Pad): trails raise training Force and speed.
+local Trail = {}
+
+function Trail.list()
+	local shared = G.shared()
+	return type(shared) == "table" and type(shared.Trails) == "table" and shared.Trails or {}
+end
+
+-- "buy" the best trail your cash covers, or "wear" the best one you own.
+function Trail.target()
+	local owned, worn = {}, LocalPlayer:GetAttribute("Trail")
+	for _, key in decode(LocalPlayer:GetAttribute("Trails")) do
+		owned[key] = true
+	end
+	local cash = G.cash() - Settings.keepCash
+	local mine, buy = nil, nil
+	for _, trail in Trail.list() do
+		local boost = tonumber(trail.Boost) or 0
+		if owned[trail.Key] then
+			if not mine or boost > (tonumber(mine.Boost) or 0) then
+				mine = trail
+			end
+		elseif (tonumber(trail.Price) or math.huge) <= cash and (not buy or boost > (tonumber(buy.Boost) or 0)) then
+			buy = trail
+		end
+	end
+	if buy and (not mine or (tonumber(buy.Boost) or 0) > (tonumber(mine.Boost) or 0)) then
+		return "buy", buy.Key
+	end
+	if mine and worn ~= mine.Key then
+		return "wear", mine.Key
+	end
+	return nil
+end
+
+function Trail.pad()
+	local shop = workspace:FindFirstChild("TrailShop")
+	local pad = shop and shop:GetAttribute("Pad")
+	return typeof(pad) == "Vector3" and pad or nil
+end
+
+-- Free Moon Egg of your base (tag MoonEgg, attrs Owner / Ends / Opening), every 12 h.
+local Moon = {}
+
+function Moon.egg()
+	for _, model in CollectionService:GetTagged("MoonEgg") do
+		if model:IsA("Model") and model.Parent and model:GetAttribute("Owner") == LocalPlayer.UserId then
+			return model
+		end
+	end
+	return nil
+end
+
+function Moon.ready()
+	local model = Moon.egg()
+	local ends = model and tonumber(model:GetAttribute("Ends"))
+	if model and ends and ends <= serverNow() and model:GetAttribute("Opening") ~= true then
+		return model
+	end
+	return nil
+end
+
+-- 8.2 Base jobs ----------------------------------------------------------------------------
+
+local Base = { walkSign = nil, feedFails = 0, placeFails = 0, feeding = false, mountFails = 0 }
+
+function Base.feedTarget()
+	local best, bestScore = nil, nil
+	for _, inc in G.incubators() do
+		if inc.inside and not inc.locked and inc.prompt and inc.progress < 1 then
+			local score = Settings.feedOrder == "Highest progress" and -inc.progress or inc.progress
+			if not bestScore or score < bestScore then
+				best, bestScore = inc, score
+			end
+		end
+	end
+	return best
+end
+
+function Base.takeRule(inc)
+	if Settings.takeAt == "Never" or not inc.inside or inc.locked or typeof(inc.key) ~= "string" then
+		return false
+	end
+	if Settings.takeAt == "Any egg (when full)" then
+		return inc.progress >= 1
+	end
+	local target = G.eggIndexByName(Settings.takeAt)
+	local index = G.eggIndexByKey(inc.key)
+	if target <= 0 or index <= 0 then
+		return false
+	end
+	return index > target or (index == target and inc.progress >= 1)
+end
+
+function Base.takeTarget()
+	for _, inc in G.incubators() do
+		if inc.prompt and Base.takeRule(inc) then
+			return inc
+		end
+	end
+	return nil
+end
+
+function Base.sellable()
+	local out = {}
+	for _, tool in G.inventory().Pets do
+		local tier = tool:GetAttribute("PetTier")
+		local mutation = tool:GetAttribute("PetMutation")
+		local giant = tonumber(tool:GetAttribute("PetGiant")) or 0
+		local id = tool:GetAttribute("PetId")
+		local keep = (Settings.keepMutated and typeof(mutation) == "string" and mutation ~= "" and mutation ~= "Normal")
+			or (Settings.keepGiant and giant > 0)
+			or tool:GetAttribute("Locked") == true
+		if typeof(id) == "string" and typeof(tier) == "string" and table.find(Settings.sellTiers, tier) and not keep then
+			table.insert(out, tool)
+		end
+	end
+	return out
+end
+
+function Base.fruitsSorted()
+	local fruits = G.inventory().Fruits
+	local valid = {}
+	for _, tool in fruits do
+		if G.feedable(tool) then
+			table.insert(valid, tool)
+		end
+	end
+	table.sort(valid, function(a, b)
+		if Settings.fruitOrder == "Worst fruit first" then
+			return G.fruitXP(a) < G.fruitXP(b)
+		end
+		return G.fruitXP(a) > G.fruitXP(b)
+	end)
+	return valid
+end
+
+-- Which base job is due now (nil = none). Each one has a cool-down after failures.
+function Base.pick()
+	local inv = G.inventory()
+	local fruitCount = 0
+	for _, tool in inv.Fruits do
+		if G.feedable(tool) then
+			fruitCount += 1
+		end
+	end
+	local fruitsFull = #inv.Fruits >= G.invMax("Fruits")
+	-- once a feeding trip starts it goes on until every fruit is fed (or no egg can take more)
+	if Settings.feed and not cooling("feed") and fruitCount > 0
+		and (Base.feeding or fruitCount >= Settings.feedBatch or not (Settings.farm or Settings.anyFruit) or fruitsFull) and Base.feedTarget() then
+		Base.feeding = true
+		return "feed"
+	end
+	Base.feeding = false
+	if Settings.take and not cooling("take") and #inv.Eggs < G.invMax("Eggs") and Base.takeTarget() then
+		return "take"
+	end
+	if Settings.place and not cooling("place") and #inv.Eggs > 0 and #G.penEggs() < G.penEggsMax() then
+		return "place"
+	end
+	if Settings.sell and not cooling("sell") then
+		local sellable = Base.sellable()
+		if #sellable > 0 and (#sellable >= Settings.sellBatch or not Settings.farm or #inv.Pets >= G.invMax("Pets")) then
+			return "sell"
+		end
+	end
+	if Settings.upgrade and not cooling("upgrade") and Base.walkSign then
+		return "upgrade"
+	end
+	if Settings.mountBuy and not cooling("mount") and Mount.buyTarget() then
+		return "mount"
+	end
+	if Settings.axe and not cooling("axe") and Axe.target() then
+		return "axe"
+	end
+	if Settings.trail and not cooling("trail") and Trail.target() then
+		return "trail"
+	end
+	if Settings.moonEgg and not cooling("moon") and #inv.Pets < G.invMax("Pets") and Moon.ready() then
+		return "moon"
+	end
+	return nil
+end
+
+function Base.feed(root)
+	local inc = Base.feedTarget()
+	if not inc then
+		return
+	end
+	setStatus(Lx(L("Feeding incubator ", "Alimentando incubadora ", "Alimentando incubadora "), inc.slot))
+	if not goNear(root, G.promptPos(inc.prompt, inc.model) or inc.pos, 5) then
+		return
+	end
+	local fruit = Base.fruitsSorted()[1]
+	if not fruit then
+		return
+	end
+	G.equip(fruit)
+	task.wait(0.25)
+	local before = inc.xp
+	G.firePrompt(inc.prompt, Settings.promptMode)
+	local t0 = os.clock()
+	while os.clock() - t0 < 2 and fruit.Parent and (tonumber(inc.model:GetAttribute("EggXP")) or 0) == before do
+		task.wait(0.1)
+	end
+	if not fruit.Parent or fruit.Parent == nil or (tonumber(inc.model:GetAttribute("EggXP")) or 0) ~= before then
+		Stats.fed += 1
+		Base.feedFails = 0
+	else
+		Base.feedFails = (Base.feedFails or 0) + 1
+		if Base.feedFails >= 3 then
+			Base.feedFails = 0
+			coolDown("feed", 30)
+			G.note("Feed failed 3x (prompt) - retry in 30 s")
+		end
+	end
+end
+
+function Base.take(root)
+	local inc = Base.takeTarget()
+	if not inc then
+		return
+	end
+	setStatus(Lx(L("Taking the egg of incubator ", "Pegando o ovo da incubadora ", "Tomando el huevo de la incubadora "), inc.slot))
+	if not goNear(root, G.promptPos(inc.prompt, inc.model) or inc.pos, 5) then
+		return
+	end
+	G.unequip()
+	task.wait(0.2)
+	local eggsBefore = #G.inventory().Eggs
+	G.firePrompt(inc.prompt, Settings.promptMode)
+	local t0 = os.clock()
+	while os.clock() - t0 < 3 and #G.inventory().Eggs == eggsBefore do
+		task.wait(0.1)
+	end
+	if #G.inventory().Eggs > eggsBefore then
+		Stats.taken += 1
+		G.note("Egg taken from incubator " .. inc.slot)
+	else
+		coolDown("take", 20)
+		G.note("Take egg failed - retry in 20 s")
+	end
+end
+
+function Base.place(root)
+	local point = G.penPoint()
+	if not point then
+		coolDown("place", 30)
+		Worker.issue = L("Pen not found.", "Cercado não encontrado.", "Corral no encontrado.")
+		return
+	end
+	setStatus(L("Placing an egg in the pen", "Colocando um ovo no cercado", "Colocando un huevo en el corral"))
+	if not G.inPen(root.Position) and not goNear(root, point, 3) then
+		return
+	end
+	-- best egg first (highest egg index)
+	local eggs = G.inventory().Eggs
+	table.sort(eggs, function(a, b)
+		return G.eggIndexByKey(a:GetAttribute("EggTier")) > G.eggIndexByKey(b:GetAttribute("EggTier"))
+	end)
+	local egg = eggs[1]
+	if not egg then
+		return
+	end
+	local before = #G.penEggs()
+	G.equip(egg)
+	task.wait(0.25)
+	pcall(function()
+		egg:Activate() -- the game's EggTapClient does the same with an egg in hand
+	end)
+	local t0 = os.clock()
+	while os.clock() - t0 < 2.5 and #G.penEggs() == before do
+		task.wait(0.1)
+	end
+	if #G.penEggs() > before then
+		Stats.placed += 1
+		G.note("Egg placed in the pen")
+	else
+		Base.placeFails = (Base.placeFails or 0) + 1
+		if Base.placeFails >= 3 then
+			Base.placeFails = 0
+			coolDown("place", 30)
+			G.note("Place egg failed 3x - retry in 30 s")
+		end
+	end
+end
+
+function Base.sell(root)
+	local pad = G.sellPad()
+	if not pad then
+		coolDown("sell", 60)
+		Worker.issue = L("Sell Shop not found.", "Loja de venda não encontrada.", "Tienda de venta no encontrada.")
+		return
+	end
+	setStatus(L("Selling pets at the Sell Shop", "Vendendo pets na loja", "Vendiendo mascotas en la tienda"))
+	if not goNear(root, pad, 5) then
+		return
+	end
+	local tools = Base.sellable()
+	local ids, value = {}, 0
+	for _, tool in tools do
+		table.insert(ids, tool:GetAttribute("PetId"))
+		value += G.petPrice(tool)
+	end
+	if #ids == 0 then
+		return
+	end
+	local cashBefore = G.cash()
+	G.unequip()
+	G.fire("SellPets", ids)
+	local t0 = os.clock()
+	while os.clock() - t0 < 3 and #Base.sellable() >= #ids do
+		task.wait(0.1)
+	end
+	local left = #Base.sellable()
+	if left < #ids then
+		local sold = #ids - left
+		Stats.sold += sold
+		Stats.soldValue += math.max(G.cash() - cashBefore, 0)
+		G.note(("Sold %d pets (~%s)"):format(sold, fmt(value)))
+	else
+		coolDown("sell", 30)
+		G.note("Sell failed - retry in 30 s")
+	end
+end
+
+function Base.buyMount(root)
+	local key = Mount.buyTarget()
+	local pad = Mount.pad()
+	if not key or not pad then
+		coolDown("mount", 30)
+		return
+	end
+	setStatus(Lx(L("Buying mount: ", "Comprando montaria: ", "Comprando montura: "), Mount.name(key)))
+	if not goNear(root, pad, 4) then
+		return
+	end
+	local ok, result, reason = G.invoke("MountShop", "Buy", key)
+	if ok and result == true then
+		Base.mountFails = 0
+		G.note("Mount bought: " .. key)
+		toast(Lx(L("New mount: ", "Nova montaria: ", "Nueva montura: "), Mount.name(key)), "success")
+		coolDown("mount", 5)
+	else
+		Base.mountFails += 1
+		G.note("Mount buy failed: " .. tostring(reason or result))
+		coolDown("mount", Base.mountFails >= 3 and 120 or 20)
+	end
+end
+
+function Base.buyAxe(root)
+	local level, nextAxe = Axe.target()
+	local pad = Axe.pad()
+	if not level or not pad then
+		coolDown("axe", 30)
+		return
+	end
+	setStatus(Lx(L("Buying axe: ", "Comprando machado: ", "Comprando hacha: "), tostring(nextAxe.Name)))
+	if not goNear(root, pad, 3) then
+		return
+	end
+	Mover.stop()
+	task.wait(0.8 + math.random() * 0.5) -- the shop window opens, then the player clicks
+	local ok, result = G.invoke("AxeShop", "Buy", level + 1)
+	if ok and G.num("AxeLevel") > level then
+		Stats.axes += 1
+		G.note("Axe bought: " .. tostring(nextAxe.Name))
+		toast(Lx(L("New axe: ", "Novo machado: ", "Nueva hacha: "), tostring(nextAxe.Name)), "success")
+		coolDown("axe", 5)
+	else
+		G.note("Axe buy answer: " .. tostring(result))
+		coolDown("axe", 60)
+	end
+end
+
+function Base.trailShop(root)
+	local action, key = Trail.target()
+	local pad = Trail.pad()
+	if not action or not pad or G.isPvP(pad) then
+		coolDown("trail", 30)
+		return
+	end
+	setStatus(Lx(action == "buy" and L("Buying trail: ", "Comprando rastro: ", "Comprando estela: ") or L("Putting on trail: ", "Equipando rastro: ", "Equipando estela: "), tostring(key)))
+	if not goNear(root, pad, 4) then
+		return
+	end
+	task.wait(0.8 + math.random() * 0.5) -- the shop window opens, then the player clicks
+	G.fire("Trail", action, key)
+	local t0 = os.clock()
+	local again, nextKey = action, key
+	while os.clock() - t0 < 3 and again == action and nextKey == key do
+		task.wait(0.2)
+		again, nextKey = Trail.target()
+	end
+	if again == action and nextKey == key then
+		G.note("Trail " .. action .. " failed: " .. tostring(key))
+		coolDown("trail", 60)
+	else
+		G.note("Trail " .. action .. ": " .. tostring(key))
+	end
+end
+
+function Base.openMoonEgg(root)
+	local model = Moon.ready()
+	if not model then
+		return
+	end
+	setStatus(L("Opening the Moon Egg", "Abrindo o Moon Egg", "Abriendo el Moon Egg"))
+	if not goNear(root, model:GetPivot().Position, 7) then
+		return
+	end
+	-- the game's own prompt ("OpenMoonEgg") sends MoonEgg("open")
+	local prompt = model:FindFirstChild("OpenMoonEgg", true)
+	if not prompt or not G.firePrompt(prompt) then
+		coolDown("moon", 10)
+		return
+	end
+	local t0 = os.clock()
+	while os.clock() - t0 < 3 and Moon.ready() do
+		task.wait(0.2)
+	end
+	if Moon.ready() then
+		G.note("Moon Egg did not open")
+		coolDown("moon", 60)
+	else
+		Stats.claims += 1
+		G.note("Moon Egg opened")
+		toast(L("Moon Egg opened", "Moon Egg aberto", "Moon Egg abierto"), "success")
+		coolDown("moon", 10)
+	end
+end
+
+function Base.upgradeWalk(root)
+	local entry = Base.walkSign
+	if not entry or not entry.model.Parent then
+		Base.walkSign = nil
+		return
+	end
+	setStatus(L("Walking to the upgrade sign", "Indo até a placa de upgrade", "Yendo al cartel de mejora"))
+	if not goNear(root, entry.pos, 6) then
+		return
+	end
+	local price, level = entry.model:GetAttribute("Price"), entry.model:GetAttribute("Level")
+	if entry.kind == "Incubator" then
+		G.fire("UpgradeIncubator", entry.slot)
+	elseif entry.kind == "Pen" then
+		G.fire("UpgradePen")
+	else
+		G.fire("TrainUpgrade")
+	end
+	task.wait(1.2)
+	if entry.model:GetAttribute("Price") ~= price or entry.model:GetAttribute("Level") ~= level then
+		Stats.upgrades += 1
+		G.note(("Upgrade bought: %s %s"):format(entry.kind, tostring(entry.slot or "")))
+	else
+		coolDown("upgrade", 60)
+	end
+	Base.walkSign = nil
+end
+
+-- 8.3 Training ---------------------------------------------------------------------------
+
+local function trainTick(root)
+	local spot = G.trainingSpot()
+	if not spot then
+		Worker.issue = L("Training pad not found.", "Área de treino não encontrada.", "Zona de entrenamiento no encontrada.")
+		return
+	end
+	if not goNear(root, spot, 2.5) then
+		setStatus(L("Going to your training pad", "Indo para o treino", "Yendo al entrenamiento"))
+		return
+	end
+	local axe = G.axe()
+	if axe then
+		G.equip(axe)
+		local now = os.clock()
+		if now - Worker.lastActivate > 0.4 then
+			Worker.lastActivate = now
+			pcall(function()
+				axe:Activate()
+			end)
+		end
+	end
+	setStatus(Lx(L("Training: Force ", "Treinando: Força ", "Entrenando: Fuerza "), fmt(G.num("Force"))))
+end
+
+-- 8.4 Knockdown (ragdoll) and bat ----------------------------------------------------------
+
+-- When a bat hits you the game's KnockbackClient ragdolls you (PlatformStand + an
+-- AlignOrientation "Knockdown" on the root) and stands you up ~1.8 s later. While that runs
+-- the worker does nothing: no MoveTo, no jumps, no prompts (fighting the fall looks like a cheat).
+local Pvp = { knockedUntil = 0, swings = {}, attacker = nil, attackerAt = 0, target = nil, targetSince = 0, lastSwing = -99, skip = {} }
+
+function Pvp.config()
+	local Config = G.mod("Config")
+	local bat = type(Config) == "table" and type(Config.Bat) == "table" and Config.Bat or {}
+	return {
+		range = tonumber(bat.Range) or 7,
+		cooldown = tonumber(bat.Cooldown) or 1,
+		fall = tonumber(bat.FallSeconds) or 1.8,
+		leeway = tonumber(bat.HitLeeway) or 6,
+	}
+end
+
+function Pvp.knocked(humanoid, root)
+	if humanoid.PlatformStand or root:FindFirstChild("Knockdown") then
+		Pvp.knockedUntil = math.max(Pvp.knockedUntil, os.clock() + 0.6)
+		return true
+	end
+	return os.clock() < Pvp.knockedUntil
+end
+
+function Pvp.bat()
+	for _, tool in G.tools() do
+		if CollectionService:HasTag(tool, "EggGameBat") then
+			return tool
+		end
+	end
+	return nil
+end
+
+function Pvp.rootOf(player)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if humanoid and root and root:IsA("BasePart") and humanoid.Health > 0 then
+		return root
+	end
+	return nil
+end
+
+function Pvp.wants(player, now)
+	if table.find(Settings.batTargets, "Anyone") then
+		return true
+	end
+	if table.find(Settings.batTargets, "Attackers") and Pvp.attacker == player and now - Pvp.attackerAt < 10 then
+		return true
+	end
+	if table.find(Settings.batTargets, "Fruit carriers") and player:GetAttribute("CarriedFruit") ~= nil then
+		return true
+	end
+	return false
+end
+
+function Pvp.pickTarget(root, now)
+	local best, bestScore = nil, math.huge
+	for _, player in Players:GetPlayers() do
+		if player ~= LocalPlayer and (Pvp.skip[player] or 0) < now and Pvp.wants(player, now) then
+			local other = Pvp.rootOf(player)
+			if other and G.isPvP(other.Position) then
+				local d = flat(other.Position - root.Position).Magnitude
+				if d <= Settings.batRange then
+					-- whoever hit you comes first
+					local score = d - ((Pvp.attacker == player) and 1000 or 0)
+					if score < bestScore then
+						best, bestScore = player, score
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- One fight step. Uses only the bat tool like a player: Activate() runs the game's own
+-- BatSwingClient (BatSwing + its own hitbox -> BatHit). Returns true while busy.
+function Pvp.tick(root)
+	if not Settings.bat or G.carried() ~= nil or not G.isPvP(root.Position) then
+		Pvp.target = nil
+		return false
+	end
+	local now = os.clock()
+	local target = Pvp.target
+	local other = target and target.Parent and Pvp.rootOf(target)
+	if not other or not G.isPvP(other.Position) or flat(other.Position - root.Position).Magnitude > Settings.batRange + 10 then
+		target, other = nil, nil
+	elseif now - Pvp.targetSince > 8 then
+		Pvp.skip[target] = now + 15 -- chased 8 s without reaching: leave it
+		target, other = nil, nil
+	end
+	if not target then
+		target = Pvp.pickTarget(root, now)
+		other = target and Pvp.rootOf(target)
+		Pvp.target = target
+		Pvp.targetSince = now
+	end
+	if not target or not other then
+		return false
+	end
+	local bat = Pvp.bat()
+	if not bat then
+		Worker.issue = L("No bat found in your inventory.", "Nenhum taco no inventário.", "No hay bate en el inventario.")
+		Pvp.target = nil
+		return false
+	end
+	stopAutoSwing()
+	local cfg = Pvp.config()
+	local offset = flat(other.Position - root.Position)
+	if offset.Magnitude > cfg.range - 2 then
+		Mover.update(other.Position)
+		setStatus(Lx(L("Chasing ", "Perseguindo ", "Persiguiendo "), target.DisplayName))
+		return true
+	end
+	-- keep walking into the target: the Humanoid turns to face it by itself (no CFrame changes)
+	Mover.update(other.Position)
+	G.equip(bat)
+	if now - Pvp.lastSwing >= cfg.cooldown + 0.1 + math.random() * 0.25 and bat.Parent == LocalPlayer.Character then
+		Pvp.lastSwing = now
+		pcall(function()
+			bat:Activate()
+		end)
+		Stats.swings += 1
+		-- the target flies away and is immune for a moment: pick it again later
+		Pvp.skip[target] = now + cfg.fall + 0.8
+		Pvp.target = nil
+	end
+	setStatus(Lx(L("Hitting ", "Batendo em ", "Golpeando a "), target.DisplayName))
+	return true
+end
+
+-- 8.5 Main step ----------------------------------------------------------------------------
+
+function Worker.step()
+	Worker.issue = nil
+	if Settings.paused then
+		stopAutoSwing()
+		Mover.stop()
+		setStatus(L("Paused", "Pausado", "En pausa"))
+		return
+	end
+	if Settings.anyFruit then
+		Farm.trackLoose()
+	end
+	local _, humanoid, root = getCharacter()
+	if not humanoid or not root then
+		stopAutoSwing()
+		Mover.reset()
+		setStatus(L("Waiting for your character", "Esperando o personagem", "Esperando al personaje"))
+		return
+	end
+	if Pvp.knocked(humanoid, root) then
+		-- ragdolled by a bat: let the game stand you up, touch nothing
+		stopAutoSwing()
+		Mover.reset()
+		setStatus(L("Knocked down: waiting to stand up", "Derrubado: esperando levantar", "Derribado: esperando levantarse"))
+		return
+	end
+	if LocalPlayer:GetAttribute("TutorialStep") ~= nil then
+		-- the tutorial blocks prompts and incubators; keep farming only
+		Worker.issue = L("Finish the game's tutorial for the egg tasks.", "Termine o tutorial do jogo para as tarefas de ovo.", "Termina el tutorial del juego para los huevos.")
+	end
+
+	-- carrying a fruit always goes home first (it is lost if you get hit)
+	if G.carried() ~= nil and (Settings.farm or Settings.collect or Settings.anyFruit) then
+		Worker.job = "bank"
+		Farm.bank(root)
+		return
+	end
+
+	local job = LocalPlayer:GetAttribute("TutorialStep") == nil and Base.pick() or nil
+	if job then
+		stopAutoSwing()
+		Worker.job = job
+		if job == "feed" then
+			Base.feed(root)
+		elseif job == "take" then
+			Base.take(root)
+		elseif job == "place" then
+			Base.place(root)
+		elseif job == "sell" then
+			Base.sell(root)
+		elseif job == "upgrade" then
+			Base.upgradeWalk(root)
+		elseif job == "mount" then
+			Base.buyMount(root)
+		elseif job == "axe" then
+			Base.buyAxe(root)
+		elseif job == "trail" then
+			Base.trailShop(root)
+		elseif job == "moon" then
+			Base.openMoonEgg(root)
+		end
+		return
+	end
+
+	if Pvp.tick(root) then
+		Worker.job = "bat"
+		return
+	end
+
+	if Settings.farm or Settings.anyFruit then
+		Worker.job = Settings.farm and "farm" or "fruit"
+		local busy = Farm.tick(root)
+		if busy or not (Settings.train and (not Settings.farm or Settings.trainMode == "When idle")) then
+			return
+		end
+	end
+
+	if Settings.train and (not Settings.farm or Settings.trainMode == "When idle") then
+		stopAutoSwing()
+		Worker.job = "train"
+		trainTick(root)
+		return
+	end
+
+	if not Settings.farm then
+		Worker.job = "idle"
+		stopAutoSwing()
+		if Mover.goal then
+			Mover.stop()
+		end
+		setStatus(L("Idle", "Parado", "Inactivo"))
+	end
+end
+
+local function workerWanted()
+	return Settings.farm or Settings.anyFruit or Settings.trail or Settings.moonEgg or Settings.bat or Settings.mountBuy or Settings.axe or Settings.feed or Settings.take or Settings.place or Settings.sell or Settings.train or (Settings.upgrade and Base.walkSign ~= nil)
+end
+
+local function syncWorker()
+	if workerWanted() and isAlive() then
+		Loops.start("worker", function()
+			return Settings.tick
+		end, Worker.step)
+	else
+		Loops.stop("worker")
+		stopAutoSwing()
+		Mover.stop()
+		Worker.job = "idle"
+		setStatus(L("Idle", "Parado", "Inactivo"))
+	end
+end
+
+-- =====================================================================================
+-- 9. REMOTE-ONLY TASKS (no walking: hatch, pets, claims, upgrades, axe)
+-- =====================================================================================
+
+local Claims = { lastHatch = {}, lastQuest = {}, lastIndex = {}, offlineDone = false, signTried = {}, lastEquipBest = -99, hatchedSince = false, dailyAt = 0, axeAt = 0, mountAt = 0, giftAt = 0 }
+
+function Claims.hatch()
+	local now = serverNow()
+	local sent = 0
+	for _, egg in G.penEggs() do
+		if type(egg) == "table" and typeof(egg.Id) == "string" and tonumber(egg.ReadyAt) and egg.ReadyAt <= now then
+			if (Claims.lastHatch[egg.Id] or 0) < os.clock() then
+				Claims.lastHatch[egg.Id] = os.clock() + 8
+				if G.fire("HatchEgg", egg.Id) then
+					sent += 1
+					Stats.hatched += 1
+					Claims.hatchedSince = true
+					G.note("Hatch egg " .. egg.Id)
+				end
+			end
+		end
+	end
+	if sent == 0 then
+		-- fallback: ready egg models in the pen (EggTapClient sends their EggId)
+		for _, model in G.penEggModels() do
+			local id = model:GetAttribute("EggId")
+			if model:GetAttribute("Ready") == true and not model:GetAttribute("Hatching") and typeof(id) == "string" and (Claims.lastHatch[id] or 0) < os.clock() then
+				Claims.lastHatch[id] = os.clock() + 8
+				if G.fire("HatchEgg", id) then
+					Stats.hatched += 1
+					Claims.hatchedSince = true
+					G.note("Hatch egg (model) " .. id)
+				end
+			end
+		end
+	end
+end
+
+function Claims.equipBest()
+	if not Claims.hatchedSince and os.clock() - Claims.lastEquipBest < 60 then
+		return
+	end
+	if #G.inventory().Pets == 0 then
+		Claims.hatchedSince = false
+		return
+	end
+	if os.clock() - Claims.lastEquipBest < 8 then
+		return
+	end
+	Claims.lastEquipBest = os.clock()
+	Claims.hatchedSince = false
+	G.fire("EquipBestPets")
+end
+
+function Claims.quests()
+	for _, quest in decode(LocalPlayer:GetAttribute("Quests")) do
+		if type(quest) == "table" and quest.done == true and typeof(quest.id) == "string" then
+			if (Claims.lastQuest[quest.id] or 0) < os.clock() then
+				Claims.lastQuest[quest.id] = os.clock() + 6
+				if G.fire("ClaimQuest", quest.id) then
+					Stats.quests += 1
+					G.note("Quest claimed: " .. quest.id)
+				end
+			end
+		end
+	end
+end
+
+function Claims.daily()
+	local nextAt = tonumber(LocalPlayer:GetAttribute("DailyNext"))
+	if not nextAt or nextAt > serverNow() or (Claims.dailyAt or 0) > os.clock() then
+		return
+	end
+	Claims.dailyAt = os.clock() + 30
+	local ok = G.invoke("Daily", "claim")
+	if ok then
+		Stats.claims += 1
+		G.note("Daily gift claimed")
+	end
+end
+
+-- Index rarity reward: every species of the rarity found and not yet claimed (IndexMenu rule).
+function Claims.index()
+	local Config = G.mod("Config")
+	if type(Config) ~= "table" or type(Config.PetPools) ~= "table" then
+		return
+	end
+	local found, claimed = {}, {}
+	for _, s in decode(LocalPlayer:GetAttribute("IndexFound")) do
+		found[s] = true
+	end
+	for _, s in decode(LocalPlayer:GetAttribute("IndexClaimed")) do
+		claimed[s] = true
+	end
+	for rarity, pool in Config.PetPools do
+		if type(pool) == "table" and #pool > 0 and not claimed[rarity] and (Claims.lastIndex[rarity] or 0) < os.clock() then
+			local all = true
+			for _, species in pool do
+				if not found[species] then
+					all = false
+					break
+				end
+			end
+			if all then
+				Claims.lastIndex[rarity] = os.clock() + 30
+				if G.fire("ClaimIndex", rarity) then
+					Stats.claims += 1
+					G.note("Index reward claimed: " .. rarity)
+				end
+			end
+		end
+	end
+end
+
+function Claims.mountEquip()
+	local best = Mount.bestOwned()
+	if not best or best == Mount.equipped() or (Claims.mountAt or 0) > os.clock() then
+		return
+	end
+	Claims.mountAt = os.clock() + 10
+	local ok, result = G.invoke("MountShop", "Equip", best)
+	if ok and result == true then
+		G.note("Mount equipped: " .. best)
+	end
+end
+
+-- Group chest (once per account; the server checks the group, we only ask when you are in it).
+function Claims.freeGift()
+	if LocalPlayer:GetAttribute("FreeGiftClaimed") == true or (Claims.giftAt or 0) > os.clock() then
+		return
+	end
+	Claims.giftAt = os.clock() + 300
+	local okGroup, inGroup = pcall(function()
+		return LocalPlayer:IsInGroup(53272871)
+	end)
+	restoreIdentity()
+	if okGroup and inGroup and G.fire("FreeGift", "claim") then
+		Stats.claims += 1
+		G.note("Free gift claim sent")
+	elseif okGroup and not inGroup then
+		G.note("Free gift: join the game's group first")
+	end
+end
+
+function Claims.offline()
+	if Claims.offlineDone then
+		return
+	end
+	Claims.offlineDone = true
+	if G.fire("OfflineEarnings", "claim") then
+		G.note("Offline earnings claim sent")
+	end
+end
+
+-- Upgrade signs: cheapest wanted upgrade that fits your cash (minus "keep cash").
+function Claims.upgradeRows()
+	local rows = {}
+	for _, entry in G.signs() do
+		local want = false
+		if entry.kind == "Training" then
+			want = table.find(Settings.upgradeKinds, "Training") ~= nil
+		elseif entry.kind == "Pen" then
+			want = table.find(Settings.upgradeKinds, "Pen") ~= nil
+		elseif entry.locked then
+			want = table.find(Settings.upgradeKinds, "Unlock incubators") ~= nil
+		else
+			want = table.find(Settings.upgradeKinds, "Incubators") ~= nil
+		end
+		entry.want = want
+		table.insert(rows, entry)
+	end
+	table.sort(rows, function(a, b)
+		return a.price < b.price
+	end)
+	return rows
+end
+
+function Claims.upgrade()
+	if Base.walkSign then
+		return
+	end
+	local cash = G.cash() - Settings.keepCash
+	for _, entry in Claims.upgradeRows() do
+		if entry.want and entry.price >= 0 and entry.price <= cash then
+			local key = entry.kind .. tostring(entry.slot) .. ":" .. tostring(entry.level)
+			if (Claims.signTried[key] or 0) < os.clock() then
+				Claims.signTried[key] = os.clock() + 20
+				-- the game only buys from the sign's prompt (10 studs): walk there first, never from afar
+				Base.walkSign = entry
+				syncWorker()
+				return
+			end
+		end
+	end
+end
+
+local function claimsStep()
+	if Settings.paused then
+		return
+	end
+	if Settings.hatch then
+		Claims.hatch()
+	end
+	if Settings.equipBest then
+		Claims.equipBest()
+	end
+	if Settings.quests then
+		Claims.quests()
+	end
+	if Settings.daily then
+		Claims.daily()
+	end
+	if Settings.index then
+		Claims.index()
+	end
+	if Settings.offline then
+		Claims.offline()
+	end
+	if Settings.mountEquip then
+		Claims.mountEquip()
+	end
+	if Settings.freeGift then
+		Claims.freeGift()
+	end
+	if Settings.upgrade then
+		Claims.upgrade()
+	end
+end
+
+local function claimsWanted()
+	return Settings.hatch or Settings.equipBest or Settings.quests or Settings.daily or Settings.index or Settings.offline or Settings.upgrade or Settings.mountEquip or Settings.freeGift
+end
+
+local function syncClaims()
+	if claimsWanted() and isAlive() then
+		Loops.start("claims", 1.5, claimsStep)
+	else
+		Loops.stop("claims")
+	end
+end
+
+-- =====================================================================================
+-- 10. GAME EVENTS (stats)
+-- =====================================================================================
+
+task.spawn(function()
+	local remotes = nil
+	for _ = 1, 40 do
+		local folder = G.eggGame()
+		remotes = folder and folder:FindFirstChild("Remotes")
+		if remotes or not isAlive() then
+			break
+		end
+		task.wait(0.5)
+	end
+	if not remotes or not isAlive() then
+		return
+	end
+	local treeHit = remotes:FindFirstChild("TreeHit")
+	if treeHit and treeHit:IsA("RemoteEvent") then
+		track(treeHit.OnClientEvent:Connect(function(_tree, who, damage)
+			if who == LocalPlayer then
+				Stats.hits += 1
+				Stats.damage += tonumber(damage) or 0
+			end
+		end))
+	end
+	local batSwing = remotes:FindFirstChild("BatSwing")
+	if batSwing and batSwing:IsA("RemoteEvent") then
+		track(batSwing.OnClientEvent:Connect(function(who)
+			if typeof(who) == "Instance" and who:IsA("Player") and who ~= LocalPlayer then
+				Pvp.swings[who] = os.clock()
+			end
+		end))
+	end
+	local knockback = remotes:FindFirstChild("Knockback")
+	if knockback and knockback:IsA("RemoteEvent") then
+		track(knockback.OnClientEvent:Connect(function(_velocity, seconds)
+			local now = os.clock()
+			Stats.knocked += 1
+			Pvp.knockedUntil = now + (tonumber(seconds) or 0.6) + 1.6
+			Mover.reset()
+			-- attacker = the closest player who swung a bat in the last 0.8 s
+			local _, _, root = getCharacter()
+			local best, bestD = nil, math.huge
+			for player, at in Pvp.swings do
+				local other = player.Parent and Pvp.rootOf(player)
+				if other and now - at < 0.8 and root then
+					local d = (other.Position - root.Position).Magnitude
+					if d < bestD then
+						best, bestD = player, d
+					end
+				end
+			end
+			if best then
+				Pvp.attacker = best
+				Pvp.attackerAt = now
+				Pvp.skip[best] = nil
+				G.note("Knocked down by " .. best.Name)
+			else
+				G.note("Knocked down")
+			end
+		end))
+	end
+	local treeFell = remotes:FindFirstChild("TreeFell")
+	if treeFell and treeFell:IsA("RemoteEvent") then
+		track(treeFell.OnClientEvent:Connect(function(tree, who)
+			if who == LocalPlayer then
+				Stats.felled += 1
+				if Settings.farm and typeof(tree) == "Instance" then
+					local pos = treeTrunk(tree)
+					Farm.fruitWait = { pos = pos, at = os.clock(), server = serverNow() }
+					if Farm.tree and Farm.tree.model == tree then
+						Farm.tree = nil
+					end
+					Farm.stand = nil -- one tree less around: a better place may be free now
+				end
+			end
+		end))
+	end
+end)
+
+-- Fruit secured (CarriedFruit cleared outside the tree zone) or lost (cleared inside it).
+track(LocalPlayer:GetAttributeChangedSignal("CarriedFruit"):Connect(function()
+	if LocalPlayer:GetAttribute("CarriedFruit") ~= nil then
+		return
+	end
+	local _, _, root = getCharacter()
+	if root and G.isPvP(root.Position) then
+		Stats.dropped += 1
+		G.note("Fruit lost inside the tree zone")
+	else
+		Stats.banked += 1
+	end
+end))
+
+track(Players.PlayerRemoving:Connect(function(player)
+	Pvp.swings[player] = nil
+	Pvp.skip[player] = nil
+	if Pvp.target == player then
+		Pvp.target = nil
+	end
+	if Pvp.attacker == player then
+		Pvp.attacker = nil
+	end
+end))
+
+track(LocalPlayer.CharacterAdded:Connect(function()
+	Mover.reset()
+	Pvp.target = nil
+	Pvp.knockedUntil = 0
+	Farm.tree = nil
+	Farm.fruit = nil
+	Worker.setAutoSwing = false
+end))
+
+-- =====================================================================================
+-- 11. TEXT BUILDERS (trackers)
+-- =====================================================================================
+
+local Text = {}
+
+function Text.status()
+	local lines = {
+		T(Worker.status),
+		T(L("Task: ", "Tarefa: ", "Tarea: ")) .. Worker.job .. "  ·  " .. T(L("Move: ", "Movimento: ", "Movimiento: ")) .. Mover.mode,
+	}
+	if Worker.issue then
+		table.insert(lines, "⚠ " .. T(Worker.issue))
+	end
+	local curtain = G.curtain()
+	if curtain.closed then
+		table.insert(lines, T(L("Curtain: closed, opens in ", "Cortina: fechada, abre em ", "Cortina: cerrada, abre en ")) .. clock(curtain.opensIn or 0))
+	elseif curtain.closesIn then
+		table.insert(lines, T(L("Curtain: open, closes in ", "Cortina: aberta, fecha em ", "Cortina: abierta, cierra en ")) .. clock(curtain.closesIn))
+	end
+	if G.carried() ~= nil then
+		table.insert(lines, T(L("Carrying: ", "Carregando: ", "Llevando: ")) .. tostring(G.carried()))
+	end
+	return table.concat(lines, "\n")
+end
+
+function Text.session()
+	local elapsed = os.clock() - Stats.startedAt
+	local cashGain = Stats.startCash and (G.cash() - Stats.startCash) or 0
+	return table.concat({
+		T(L("Time: ", "Tempo: ", "Tiempo: ")) .. clock(elapsed) .. "  ·  " .. T(L("Cash gained: ", "Dinheiro ganho: ", "Dinero ganado: ")) .. fmt(cashGain),
+		T(L("Hits: ", "Golpes: ", "Golpes: ")) .. Stats.hits .. "  ·  " .. T(L("Trees felled: ", "Árvores derrubadas: ", "Árboles talados: ")) .. Stats.felled,
+		T(L("Fruit picked / secured / lost: ", "Frutas pegas / guardadas / perdidas: ", "Frutas recogidas / guardadas / perdidas: ")) .. Stats.picked .. " / " .. Stats.banked .. " / " .. Stats.dropped,
+		T(L("Fed: ", "Alimentadas: ", "Alimentadas: ")) .. Stats.fed .. "  ·  " .. T(L("Eggs taken / placed / hatched: ", "Ovos pegos / colocados / chocados: ", "Huevos tomados / colocados / eclosionados: ")) .. Stats.taken .. " / " .. Stats.placed .. " / " .. Stats.hatched,
+		T(L("Pets sold: ", "Pets vendidos: ", "Mascotas vendidas: ")) .. Stats.sold .. " (" .. fmt(Stats.soldValue) .. ")  ·  " .. T(L("Upgrades: ", "Upgrades: ", "Mejoras: ")) .. Stats.upgrades .. "  ·  " .. T(L("Axes: ", "Machados: ", "Hachas: ")) .. Stats.axes,
+		T(L("Bat swings: ", "Golpes de taco: ", "Golpes de bate: ")) .. Stats.swings .. "  ·  " .. T(L("Times knocked down: ", "Vezes derrubado: ", "Veces derribado: ")) .. Stats.knocked,
+		T(L("Quests: ", "Missões: ", "Misiones: ")) .. Stats.quests .. "  ·  " .. T(L("Other claims: ", "Outros resgates: ", "Otros reclamos: ")) .. Stats.claims .. "  ·  " .. T(L("Requests sent: ", "Pedidos enviados: ", "Pedidos enviados: ")) .. G.sends,
+	}, "\n")
+end
+
+function Text.tree()
+	local tree = Farm.tree
+	if not tree or not tree.model.Parent then
+		local count = #G.trees()
+		return T(L("No target. Standing trees seen: ", "Sem alvo. Árvores de pé: ", "Sin objetivo. Árboles en pie: ")) .. count
+	end
+	local zone = G.zoneInfo(tree.zone or 0)
+	local health = tonumber(tree.model:GetAttribute("Health")) or 0
+	local pct = math.floor((1 - health / math.max(tree.max, 1)) * 100 + 0.5)
+	local _, _, root = getCharacter()
+	local dist = root and math.floor(flat(tree.pos - root.Position).Magnitude) or 0
+	local parts = G.mutationParts(tree.model:GetAttribute("Mutation"))
+	return table.concat({
+		T(L("Tree: ", "Árvore: ", "Árbol: ")) .. tree.model.Name .. "  (" .. T(L("zone ", "zona ", "zona ")) .. tostring(tree.zone) .. (zone and (" · " .. tostring(zone.Name)) or "") .. ")",
+		T(L("Fruit: ", "Fruta: ", "Fruta: ")) .. tostring(zone and zone.Fruit or "?") .. "  ·  " .. T(L("Distance: ", "Distância: ", "Distancia: ")) .. dist,
+		T(L("Health: ", "Vida: ", "Vida: ")) .. fmt(health) .. " / " .. fmt(tree.max) .. "  (" .. pct .. "% " .. T(L("cut", "cortado", "talado")) .. ")",
+		T(L("State: ", "Estado: ", "Estado: ")) .. tostring(tree.model:GetAttribute("State")) .. "  ·  " .. T(L("Mutation: ", "Mutação: ", "Mutación: ")) .. (#parts > 0 and table.concat(parts, " + ") or "-"),
+	}, "\n")
+end
+
+-- Loose fruit of the whole map, by zone, and why some are not picked up.
+function Text.loose()
+	local _, _, root = getCharacter()
+	local rows = G.guide("GuideGroundFruits")
+	if #rows == 0 or not root then
+		return T(L("No loose fruit on the ground now", "Nenhuma fruta solta no chão agora", "Ninguna fruta suelta en el suelo ahora"))
+	end
+	local why = {
+		off = L("option off", "opção desligada", "opción apagada"),
+		force = L("not enough Force for the zone", "falta Força para a zona", "falta Fuerza para la zona"),
+		event = L("event fruit", "fruta de evento", "fruta de evento"),
+		range = L("lower zone, too far", "zona inferior, longe demais", "zona inferior, demasiado lejos"),
+		filter = L("mutation filter", "filtro de mutação", "filtro de mutación"),
+		time = L("would disappear before you arrive", "some antes de você chegar", "desaparece antes de llegar"),
+		curtain = L("no time before the curtain closes", "sem tempo antes da cortina fechar", "sin tiempo antes de que cierre la cortina"),
+	}
+	local zones, order = {}, {}
+	for _, row in rows do
+		local entry = zones[row.zone]
+		if not entry then
+			entry = { count = 0, ok = 0, why = nil }
+			zones[row.zone] = entry
+			table.insert(order, row.zone)
+		end
+		entry.count += 1
+		local ok, reason = Farm.looseOk(root, row.pos, row.zone, row.fruit, row.mutation)
+		if ok then
+			entry.ok += 1
+		else
+			entry.why = reason
+		end
+	end
+	table.sort(order, function(a, b)
+		return a > b
+	end)
+	local lines = {}
+	for _, zone in order do
+		local entry = zones[zone]
+		local info = G.zoneInfo(zone)
+		local line = string.format("%s %d %s · x%d", entry.ok > 0 and "✓" or "✗", zone, tostring(info and info.Name or ""), entry.count)
+		if entry.ok < entry.count and entry.why then
+			line ..= " (" .. T(why[entry.why]) .. ")"
+		end
+		table.insert(lines, line)
+	end
+	return table.concat(lines, "\n")
+end
+
+-- Mutated trees standing now in every zone (highest zone first).
+function Text.mutants()
+	local rows = G.guide("GuideTrees")
+	if #rows == 0 then
+		rows = G.trees() -- list not published: only the loaded trees
+	end
+	local found = {}
+	for _, row in rows do
+		local parts = G.mutationParts(row.mutation)
+		if #parts > 0 then
+			table.insert(found, { zone = row.zone or 0, text = table.concat(parts, " + ") })
+		end
+	end
+	table.sort(found, function(a, b)
+		return a.zone > b.zone
+	end)
+	if #found == 0 then
+		return T(L("No mutated tree standing now", "Nenhuma árvore com mutação agora", "Ningún árbol con mutación ahora"))
+	end
+	local lines = {}
+	for i, entry in found do
+		if i > 12 then
+			table.insert(lines, "+" .. (#found - 12))
+			break
+		end
+		local info = G.zoneInfo(entry.zone)
+		table.insert(lines, (G.zoneOpen(entry.zone) and "✓ " or "✗ ") .. entry.text .. "  ·  " .. entry.zone .. " " .. tostring(info and info.Name or FALLBACK_ZONES[entry.zone] or ""))
+	end
+	return table.concat(lines, "\n")
+end
+
+function Text.zones()
+	local lines = {}
+	local force = G.num("Force")
+	local names = G.zoneNames()
+	for i, name in names do
+		local need = G.zoneForce(i)
+		local open = G.zoneOpen(i)
+		local info = G.zoneInfo(i)
+		table.insert(lines, string.format("%s %d. %s (%s) · %s %s", open and "✔" or "✖", i, name, info and tostring(info.Fruit) or "?", T(L("Force", "Força", "Fuerza")), fmt(need)))
+		if not open and i > G.bestOpenZone() + 2 then
+			table.insert(lines, "…")
+			break
+		end
+	end
+	return T(L("Your Force: ", "Sua Força: ", "Tu Fuerza: ")) .. fmt(force) .. "\n" .. table.concat(lines, "\n")
+end
+
+function Text.inventory()
+	local inv = G.inventory()
+	local byFruit = {}
+	local order = {}
+	for _, tool in inv.Fruits do
+		local name = tostring(tool:GetAttribute("Fruit"))
+		if not byFruit[name] then
+			byFruit[name] = 0
+			table.insert(order, name)
+		end
+		byFruit[name] += 1
+	end
+	local fruitLine = {}
+	for _, name in order do
+		table.insert(fruitLine, name .. " x" .. byFruit[name])
+	end
+	local eggLine = {}
+	for _, tool in inv.Eggs do
+		table.insert(eggLine, G.eggName(tool:GetAttribute("EggTier")))
+	end
+	local petTiers = {}
+	for _, tool in inv.Pets do
+		local tier = tostring(tool:GetAttribute("PetTier"))
+		petTiers[tier] = (petTiers[tier] or 0) + 1
+	end
+	local petLine = {}
+	for _, tier in TIERS do
+		if petTiers[tier] then
+			table.insert(petLine, tier .. " x" .. petTiers[tier])
+		end
+	end
+	return table.concat({
+		T(L("Fruits: ", "Frutas: ", "Frutas: ")) .. #inv.Fruits .. " / " .. G.invMax("Fruits") .. (#fruitLine > 0 and ("\n  " .. table.concat(fruitLine, ", ")) or ""),
+		T(L("Eggs: ", "Ovos: ", "Huevos: ")) .. #inv.Eggs .. " / " .. G.invMax("Eggs") .. (#eggLine > 0 and ("\n  " .. table.concat(eggLine, ", ")) or ""),
+		T(L("Pets (bag): ", "Pets (mochila): ", "Mascotas (bolsa): ")) .. #inv.Pets .. " / " .. G.invMax("Pets") .. (#petLine > 0 and ("\n  " .. table.concat(petLine, ", ")) or ""),
+		T(L("Pets in pen: ", "Pets no cercado: ", "Mascotas en el corral: ")) .. #G.penPets() .. " / " .. tostring(LocalPlayer:GetAttribute("PenLimit") or "?"),
+		T(L("Carrying: ", "Carregando: ", "Llevando: ")) .. tostring(G.carried() or "-"),
+	}, "\n")
+end
+
+function Text.incubators()
+	local lines = {}
+	for _, inc in G.incubators() do
+		if inc.locked then
+			table.insert(lines, string.format("#%d  %s", inc.slot, T(L("locked", "bloqueada", "bloqueada"))))
+		elseif not inc.inside then
+			table.insert(lines, string.format("#%d  %s", inc.slot, T(L("empty", "vazia", "vacía"))))
+		else
+			local mutation = (typeof(inc.mutation) == "string" and inc.mutation ~= "" and inc.mutation ~= "Normal") and (" · " .. inc.mutation) or ""
+			local giant = inc.giant > 0 and (" · Giant +" .. inc.giant .. "%") or ""
+			local take = Base.takeRule(inc) and (" · " .. T(L("ready to take", "pronto para pegar", "listo para tomar"))) or ""
+			table.insert(lines, string.format("#%d  %s  %d%%  (%s XP)%s%s%s", inc.slot, G.eggName(inc.key), math.floor(inc.progress * 100), fmt(inc.xp), mutation, giant, take))
+		end
+	end
+	if #lines == 0 then
+		return T(L("No incubator found in your plot.", "Nenhuma incubadora no seu terreno.", "No hay incubadoras en tu parcela."))
+	end
+	return table.concat(lines, "\n")
+end
+
+function Text.pen()
+	local lines = {}
+	local now = serverNow()
+	for _, egg in G.penEggs() do
+		if type(egg) == "table" then
+			local left = (tonumber(egg.ReadyAt) or now) - now
+			local name = G.eggName(egg.Tier or egg.Key or egg.EggTier)
+			table.insert(lines, string.format("%s  ·  %s", name, left > 0 and clock(left) or T(L("READY", "PRONTO", "LISTO"))))
+		end
+	end
+	local head = T(L("Growing eggs: ", "Ovos crescendo: ", "Huevos creciendo: ")) .. #lines .. " / " .. G.penEggsMax()
+	if #lines == 0 then
+		return head
+	end
+	return head .. "\n" .. table.concat(lines, "\n")
+end
+
+function Text.progress()
+	local axeName = "-"
+	local Config = G.mod("Config")
+	local level = math.floor(G.num("AxeLevel"))
+	local list = type(Config) == "table" and type(Config.Axes) == "table" and Config.Axes.List
+	if type(list) == "table" and list[level] then
+		axeName = tostring(list[level].Name)
+	end
+	local nextAxe = type(list) == "table" and list[level + 1]
+	local quests = decode(LocalPlayer:GetAttribute("Quests"))
+	local qLines = {}
+	for _, q in quests do
+		if type(q) == "table" then
+			table.insert(qLines, string.format("%s %s  %s/%s", q.done and "✔" or "·", tostring(q.id), fmt(q.p), fmt(q.g)))
+		end
+	end
+	return table.concat({
+		T(L("Cash: ", "Dinheiro: ", "Dinero: ")) .. fmt(G.cash()) .. "  ·  " .. T(L("Income/s: ", "Renda/s: ", "Ingreso/s: ")) .. fmt(G.num("IncomePerSecond")),
+		T(L("Force: ", "Força: ", "Fuerza: ")) .. fmt(G.num("Force")) .. "  ·  " .. T(L("Training level: ", "Nível de treino: ", "Nivel de entrenamiento: ")) .. fmt(G.num("TrainingLevel")),
+		T(L("Time Points: ", "Pontos de tempo: ", "Puntos de tiempo: ")) .. fmt(G.num("TimePoints")) .. "  ·  " .. T(L("Axe: ", "Machado: ", "Hacha: ")) .. axeName .. (nextAxe and (" → " .. tostring(nextAxe.Name) .. " (₱" .. fmt(nextAxe.Price) .. ")") or ""),
+		T(L("Best open zone: ", "Melhor zona liberada: ", "Mejor zona abierta: ")) .. G.bestOpenZone() .. " / " .. #G.zoneNames(),
+		T(L("Quests: ", "Missões: ", "Misiones: ")) .. (#qLines > 0 and ("\n  " .. table.concat(qLines, "\n  ")) or "-"),
+	}, "\n")
+end
+
+function Text.upgrades()
+	local lines = {}
+	for _, entry in Claims.upgradeRows() do
+		local name = entry.kind == "Incubator" and (T(L("Incubator ", "Incubadora ", "Incubadora ")) .. tostring(entry.slot)) or T(L(entry.kind, entry.kind == "Pen" and "Cercado" or "Treino", entry.kind == "Pen" and "Corral" or "Entrenamiento"))
+		local price = entry.price < 0 and T(L("max", "máx", "máx")) or fmt(entry.price)
+		local state = entry.locked and T(L(" (locked)", " (bloqueada)", " (bloqueada)")) or (" Lv " .. entry.level)
+		local afford = entry.price >= 0 and entry.price <= G.cash() and " ✔" or ""
+		table.insert(lines, name .. state .. " · " .. price .. afford .. (entry.want and "" or "  (" .. T(L("off", "desligado", "apagado")) .. ")"))
+	end
+	if #lines == 0 then
+		return T(L("No upgrade sign found in your plot.", "Nenhuma placa de upgrade no seu terreno.", "No hay carteles de mejora en tu parcela."))
+	end
+	return T(L("Cash: ", "Dinheiro: ", "Dinero: ")) .. fmt(G.cash()) .. "\n" .. table.concat(lines, "\n")
+end
+
+function Text.mounts()
+	local owned = {}
+	for key in Mount.owned() do
+		table.insert(owned, Mount.name(key) .. " x" .. string.format("%.1f", Mount.bonus(key)))
+	end
+	local sale = {}
+	local list, nextAt = Mount.onSale()
+	local mine = Mount.owned()
+	for _, key in list do
+		local info = Mount.info(key)
+		table.insert(sale, string.format("%s x%.1f · %s%s", Mount.name(key), Mount.bonus(key), fmt(info and info.Price or 0), mine[key] and (" (" .. T(L("owned", "possui", "tienes")) .. ")") or ""))
+	end
+	local equipped = Mount.equipped()
+	return table.concat({
+		T(L("Riding: ", "Montado em: ", "Montado en: ")) .. (equipped ~= "" and Mount.name(equipped) or "-"),
+		T(L("Owned: ", "Possui: ", "Tienes: ")) .. (#owned > 0 and table.concat(owned, ", ") or "-"),
+		T(L("Mount Shop: ", "Loja de montarias: ", "Tienda de monturas: ")) .. (#sale > 0 and ("\n  " .. table.concat(sale, "\n  ")) or "-"),
+		T(L("Shop changes in: ", "A loja muda em: ", "La tienda cambia en: ")) .. (nextAt and clock(nextAt - serverNow()) or "-"),
+	}, "\n")
+end
+
+function Text.report()
+	local modules = {}
+	for _, name in { "EggGame.Config", "EggGame.Trees", "EggGame.Zones", "EggGame.Mounts", "Shared.Config" } do
+		table.insert(modules, name .. "=" .. (G.modules[name] and "ok" or tostring(G.moduleErrors[name] or "not loaded")))
+	end
+	local remotes = {}
+	for _, name in { "TreeChop", "HatchEgg", "EquipBestPets", "SellPets", "UpgradeIncubator", "UpgradePen", "TrainUpgrade", "ClaimQuest", "Daily", "ClaimIndex", "AxeShop", "OfflineEarnings", "MountShop", "FreeGift", "Trail", "MoonEgg" } do
+		table.insert(remotes, name .. "=" .. (G.remote(name) and "ok" or "missing"))
+	end
+	local errors = {}
+	for name, err in Loops.errors do
+		table.insert(errors, name .. ": " .. err)
+	end
+	local _, _, root = getCharacter()
+	return table.concat({
+		"MultiHub " .. GAME_NAME .. " v" .. VERSION .. "  PlaceId " .. tostring(game.PlaceId),
+		"Modules: " .. table.concat(modules, ", "),
+		"Remotes: " .. table.concat(remotes, ", "),
+		"fireproximityprompt: " .. tostring(type(env.fireproximityprompt) == "function"),
+		"Plot: " .. tostring(G.plot() and G.plot().Name) .. "  inPvP: " .. tostring(root and G.isPvP(root.Position)) .. "  inBase: " .. tostring(root and G.inBase(root.Position)),
+		"Job: " .. Worker.job .. "  Status: " .. tostring(T(Worker.status)) .. "  Mover: " .. Mover.mode .. " (fails " .. Mover.failures .. ", at " .. (root and string.format("%d, %d, %d", root.Position.X, root.Position.Y, root.Position.Z) or "-") .. ")",
+		"Trees: " .. #G.trees() .. "  GroundFruits: " .. #G.groundFruits() .. "  Published: " .. #G.guide("GuideTrees") .. " trees / " .. #G.guide("GuideGroundFruits") .. " fruits  Zones: " .. #G.zoneGrounds() .. "  BestOpen: " .. G.bestOpenZone(),
+		"Last send: " .. G.lastSend .. "  Sends: " .. G.sends,
+		"Errors: " .. (#errors > 0 and table.concat(errors, " | ") or "none"),
+		"Log:\n" .. table.concat(G.log, "\n"),
+	}, "\n")
+end
+
+-- =====================================================================================
+-- 12. WINDOW
+-- =====================================================================================
+
+local Window = Library:CreateWindow({ Title = GAME_NAME })
+local UI = {}
+
+-- 12.1 MAIN ------------------------------------------------------------------------------
+do
+	local MainTab = Window:Tab({
+		Id = "main",
+		Title = L("Main", "Principal", "Principal"),
+		Desc = L("Status and quick controls", "Status e controles rápidos", "Estado y controles rápidos"),
+		Icon = "house",
+	})
+	local StatusSection = MainTab:Section({ Title = L("Status", "Status", "Estado") })
+	UI.status = StatusSection:Paragraph({ Title = L("Now", "Agora", "Ahora"), Text = L("Idle", "Parado", "Inactivo") })
+	UI.session = StatusSection:Paragraph({ Title = L("Session", "Sessão", "Sesión"), Text = "-" })
+
+	local Quick = MainTab:Section({
+		Title = L("Quick controls", "Controles rápidos", "Controles rápidos"),
+		Desc = L("Pause keeps every option; Stop turns every task off", "Pausar mantém as opções; Parar desliga tudo", "Pausa mantiene las opciones; Detener apaga todo"),
+	})
+	Quick:Toggle({
+		Id = "pause_all",
+		Title = L("Pause all tasks", "Pausar todas as tarefas", "Pausar todas las tareas"),
+		Default = false,
+		Callback = function(on)
+			Settings.paused = on == true
+			if Settings.paused then
+				stopAutoSwing()
+				Mover.stop()
+			end
+		end,
+	})
+	Quick:Button({
+		Title = L("Full auto (recommended set)", "Automático completo (recomendado)", "Automático completo (recomendado)"),
+		Desc = L("Turns on farm, collect, feed, take, place, hatch and claims", "Liga farm, coleta, alimentar, pegar, colocar, chocar e resgates", "Activa farm, recoger, alimentar, tomar, colocar, eclosionar y reclamos"),
+		Callback = function()
+			for _, id in { "auto_chop", "auto_collect", "auto_feed", "auto_take", "auto_place", "auto_hatch", "equip_best", "auto_quests", "auto_daily", "auto_index", "moon_egg" } do
+				Library:SetValue(id, true)
+			end
+			toast(L("Full auto on", "Automático completo ligado", "Automático completo activado"), "success")
+		end,
+	})
+	Quick:Button({
+		Title = L("Stop everything", "Parar tudo", "Detener todo"),
+		Callback = function()
+			for _, id in { "auto_chop", "auto_collect", "any_fruit", "auto_trail", "moon_egg", "auto_feed", "auto_take", "auto_place", "auto_hatch", "equip_best", "auto_sell", "auto_upgrade", "auto_axe", "auto_train", "auto_bat", "mount_buy", "mount_equip", "free_gift", "auto_quests", "auto_daily", "auto_index", "auto_offline" } do
+				Library:SetValue(id, false)
+			end
+			stopAutoSwing()
+			Mover.stop()
+			toast(L("Every task stopped", "Todas as tarefas paradas", "Todas las tareas detenidas"), "warning")
+		end,
+	})
+
+	local Claim = MainTab:Section({ Title = L("Claims", "Resgates", "Reclamos") })
+	Claim:Toggle({
+		Id = "auto_quests",
+		Title = L("Auto claim quests", "Resgatar missões", "Reclamar misiones"),
+		Desc = L("ClaimQuest when a quest is done", "ClaimQuest quando a missão termina", "ClaimQuest al completar"),
+		Default = false,
+		Callback = function(on)
+			Settings.quests = on == true
+			syncClaims()
+		end,
+	})
+	Claim:Toggle({
+		Id = "auto_daily",
+		Title = L("Auto daily gift", "Presente diário", "Regalo diario"),
+		Default = false,
+		Callback = function(on)
+			Settings.daily = on == true
+			syncClaims()
+		end,
+	})
+	Claim:Toggle({
+		Id = "auto_index",
+		Title = L("Auto index rewards", "Recompensas do índice", "Recompensas del índice"),
+		Desc = L("When every pet of a rarity is found", "Quando todos os pets de uma raridade foram achados", "Cuando encuentras todas las mascotas de una rareza"),
+		Default = false,
+		Callback = function(on)
+			Settings.index = on == true
+			syncClaims()
+		end,
+	})
+	Claim:Toggle({
+		Id = "auto_offline",
+		Title = L("Claim offline earnings", "Resgatar ganhos offline", "Reclamar ganancias offline"),
+		Desc = L("Once per run (the Welcome Back claim)", "Uma vez por execução (resgate de boas-vindas)", "Una vez por ejecución"),
+		Default = false,
+		Callback = function(on)
+			Settings.offline = on == true
+			syncClaims()
+		end,
+	})
+	Claim:Toggle({
+		Id = "free_gift",
+		Title = L("Claim group free gift", "Resgatar presente do grupo", "Reclamar regalo del grupo"),
+		Desc = L("Only when you are in the game's group (once per account)", "Só se você estiver no grupo do jogo (uma vez por conta)", "Solo si estás en el grupo del juego (una vez por cuenta)"),
+		Default = false,
+		Callback = function(on)
+			Settings.freeGift = on == true
+			syncClaims()
+		end,
+	})
+	Claim:Toggle({
+		Id = "moon_egg",
+		Title = L("Open the Moon Egg", "Abrir o Moon Egg", "Abrir el Moon Egg"),
+		Desc = L("Free egg in your base every 12 hours: walks there and opens it", "Ovo grátis na sua base a cada 12 horas: vai até lá e abre", "Huevo gratis en tu base cada 12 horas: va y lo abre"),
+		Default = false,
+		Callback = function(on)
+			Settings.moonEgg = on == true
+			syncWorker()
+		end,
+	})
+end
+
+-- 12.2 FARM ------------------------------------------------------------------------------
+do
+	local FarmTab = Window:Tab({
+		Id = "farm",
+		Title = L("Farm", "Farm", "Farm"),
+		Desc = L("Chop trees and collect fruit", "Cortar árvores e coletar frutas", "Talar árboles y recoger frutas"),
+		Icon = "axe",
+	})
+	local Chop = FarmTab:Section({ Title = L("Auto Farm", "Farm automático", "Farm automático") })
+	Chop:Toggle({
+		Id = "auto_chop",
+		Title = L("Auto Chop", "Cortar automático", "Talar automático"),
+		Desc = L("Walks to a tree of your zones and chops it", "Vai até uma árvore das suas zonas e corta", "Va a un árbol de tus zonas y lo tala"),
+		Tooltip = L("Zones you lack Force for are never used.", "Zonas sem Força suficiente nunca são usadas.", "Las zonas sin Fuerza suficiente nunca se usan."),
+		Default = false,
+		Callback = function(on)
+			Settings.farm = on == true
+			if not Settings.farm then
+				Farm.tree = nil
+				stopAutoSwing()
+			end
+			syncWorker()
+		end,
+	})
+	Chop:Toggle({
+		Id = "auto_collect",
+		Title = L("Auto Collect fruit", "Coletar frutas", "Recoger frutas"),
+		Desc = L("Picks up the fruit and carries it out of the zone", "Pega a fruta e leva para fora da zona", "Recoge la fruta y la saca de la zona"),
+		Default = true,
+		Callback = function(on)
+			Settings.collect = on == true
+			syncWorker()
+		end,
+	})
+	Chop:Toggle({
+		Id = "any_fruit",
+		Title = L("Also pick loose fruit", "Pegar frutas soltas", "Recoger frutas sueltas"),
+		Desc = L("Goes for any fruit on the ground in your open zones. Works alone, without Auto Chop", "Vai até qualquer fruta no chão das suas zonas liberadas. Funciona sozinha, sem o Cortar automático", "Va a cualquier fruta del suelo en tus zonas abiertas. Funciona sola, sin Talar automático"),
+		Default = false,
+		Callback = function(on)
+			Settings.anyFruit = on == true
+			Farm.fruit = nil
+			syncWorker()
+		end,
+	})
+	Chop:Slider({
+		Id = "loose_range",
+		Title = L("Loose fruit distance (studs)", "Distância das frutas soltas (studs)", "Distancia de frutas sueltas (studs)"),
+		Desc = L("Only with Auto Chop on, for zones below your farm zone", "Só com o Cortar automático ligado, para zonas abaixo da sua zona de farm", "Solo con Talar automático, para zonas por debajo de la tuya"),
+		Min = 50,
+		Max = 1000,
+		Step = 10,
+		Default = 200,
+		Callback = function(value)
+			Settings.looseRange = math.clamp(tonumber(value) or 200, 50, 1000)
+		end,
+	})
+	Chop:Dropdown({
+		Id = "loose_order",
+		Title = L("Loose fruit order", "Ordem das frutas soltas", "Orden de frutas sueltas"),
+		Options = { "Best zone first", "Nearest first" },
+		Default = "Best zone first",
+		Callback = function(option)
+			Settings.looseOrder = option
+			Farm.fruit = nil
+		end,
+	})
+	Chop:Toggle({
+		Id = "loose_wait",
+		Title = L("Wait in the best zone", "Esperar na melhor zona", "Esperar en la mejor zona"),
+		Desc = L("Fruit disappears in 45 s: waits near the last zones instead of at home (players can hit you there)", "A fruta some em 45 s: espera perto das últimas zonas em vez de em casa (lá outros jogadores podem te bater)", "La fruta desaparece en 45 s: espera cerca de las últimas zonas y no en casa (allí pueden golpearte)"),
+		Default = true,
+		Callback = function(on)
+			Settings.looseWait = on == true
+		end,
+	})
+	UI.loose = Chop:Paragraph({ Title = L("Loose fruit now", "Frutas soltas agora", "Frutas sueltas ahora"), Text = "-" })
+	Chop:Toggle({
+		Id = "avoid_curtain",
+		Title = L("Respect the curtain", "Respeitar a cortina", "Respetar la cortina"),
+		Desc = L("Leave and wait while the forest curtain is closed", "Sair e esperar com a cortina fechada", "Salir y esperar con la cortina cerrada"),
+		Default = true,
+		Callback = function(on)
+			Settings.avoidCurtain = on == true
+		end,
+	})
+
+	local Target = FarmTab:Section({ Title = L("Farm settings", "Configurações do farm", "Ajustes del farm") })
+	Target:Dropdown({
+		Id = "zone_mode",
+		Title = L("Zone choice", "Escolha da zona", "Elección de zona"),
+		Options = { "Best unlocked zone", "Chosen zones" },
+		Default = "Best unlocked zone",
+		Callback = function(option)
+			Settings.zoneMode = option
+			Farm.tree = nil
+		end,
+	})
+	Target:MultiDropdown({
+		Id = "zones",
+		Title = L("Chosen zones", "Zonas escolhidas", "Zonas elegidas"),
+		Desc = L("Used with 'Chosen zones'", "Usado com 'Zonas escolhidas'", "Se usa con 'Zonas elegidas'"),
+		Options = G.zoneNames(),
+		Default = { "Apple Orchard" },
+		Callback = function(list)
+			Settings.zones = list or {}
+			Farm.tree = nil
+		end,
+	})
+	Target:Dropdown({
+		Id = "empty_zone",
+		Title = L("When your zone has no trees", "Quando sua zona não tem árvores", "Cuando tu zona no tiene árboles"),
+		Desc = L("Wait = walk around it until new trees grow; lower = chop the zone below meanwhile", "Esperar = anda nela até nascerem árvores; inferior = corta a zona abaixo enquanto isso", "Esperar = camina por ella hasta que crezcan; inferior = tala la zona de abajo mientras tanto"),
+		Options = { "Wait for new trees", "Farm a lower zone" },
+		Default = "Wait for new trees",
+		Callback = function(option)
+			Settings.emptyZone = option
+			Farm.tree = nil
+		end,
+	})
+	Target:Dropdown({
+		Id = "swing_mode",
+		Title = L("Swing method", "Método de golpe", "Método de golpe"),
+		Desc = L("Game Auto Swing = the game's own button", "Auto Swing do jogo = o botão do próprio jogo", "Auto Swing del juego = el botón del juego"),
+		Options = { "Game Auto Swing", "Tool click" },
+		Default = "Game Auto Swing",
+		Callback = function(option)
+			Settings.swingMode = option
+			stopAutoSwing()
+		end,
+	})
+	UI.zones = Target:Paragraph({ Title = L("Zones and Force", "Zonas e Força", "Zonas y Fuerza"), Text = "-" })
+
+	local Mutant = FarmTab:Section({
+		Title = L("Tree mutations", "Mutações das árvores", "Mutaciones de los árboles"),
+		Desc = L("Mutated trees first, or only them", "Árvores com mutação primeiro, ou só elas", "Árboles con mutación primero, o solo ellos"),
+	})
+	Mutant:Toggle({
+		Id = "mutation_first",
+		Title = L("Mutated trees first", "Árvores com mutação primeiro", "Árboles con mutación primero"),
+		Desc = L("If your zone has a mutated tree, chops it before the normal ones and before loose fruit", "Se a sua zona tiver árvore com mutação, corta ela antes das normais e das frutas soltas", "Si tu zona tiene un árbol con mutación, lo tala antes que los normales y la fruta suelta"),
+		Default = true,
+		Callback = function(on)
+			Settings.mutFirst = on == true
+		end,
+	})
+	Mutant:Toggle({
+		Id = "mutation_only",
+		Title = L("Only mutated trees", "Só árvores com mutação", "Solo árboles con mutación"),
+		Desc = L("Off = chops every tree. Needs Auto Chop on", "Desligado = corta todas. Precisa do Cortar automático ligado", "Apagado = tala todos. Necesita Talar automático"),
+		Default = false,
+		Callback = function(on)
+			Settings.mutOnly = on == true
+			Farm.tree = nil
+		end,
+	})
+	Mutant:MultiDropdown({
+		Id = "tree_mutations",
+		Title = L("Mutations", "Mutações", "Mutaciones"),
+		Desc = L("Used by both options. Nothing selected = any mutation", "Vale para as duas opções. Nada selecionado = qualquer mutação", "Vale para ambas opciones. Nada seleccionado = cualquier mutación"),
+		Options = G.mutationNames(),
+		Default = {},
+		Callback = function(list)
+			Settings.mutations = list or {}
+			Farm.tree = nil
+			Farm.fruit = nil
+		end,
+	})
+	Mutant:Dropdown({
+		Id = "mutation_missing",
+		Title = L("When there is none", "Quando não tiver nenhuma", "Cuando no haya ninguno"),
+		Options = { "Wait for one", "Chop normal trees" },
+		Default = "Wait for one",
+		Callback = function(option)
+			Settings.mutMissing = option
+			Farm.tree = nil
+		end,
+	})
+	Mutant:Toggle({
+		Id = "mutation_all_zones",
+		Title = L("Search every unlocked zone", "Procurar em todas as zonas liberadas", "Buscar en todas las zonas abiertas"),
+		Desc = L("Off = only the zones of the farm settings", "Desligado = só as zonas das configurações do farm", "Apagado = solo las zonas de los ajustes del farm"),
+		Default = true,
+		Callback = function(on)
+			Settings.mutAllZones = on == true
+			Farm.tree = nil
+		end,
+	})
+	Mutant:Toggle({
+		Id = "loose_filter",
+		Title = L("Same filter for loose fruit", "Mesmo filtro nas frutas soltas", "Mismo filtro en frutas sueltas"),
+		Desc = L("Loose fruit: only the mutations chosen above", "Frutas soltas: só as mutações escolhidas acima", "Frutas sueltas: solo las mutaciones elegidas arriba"),
+		Default = false,
+		Callback = function(on)
+			Settings.looseFilter = on == true
+			Farm.fruit = nil
+		end,
+	})
+	UI.mutants = Mutant:Paragraph({ Title = L("Mutated trees now", "Árvores com mutação agora", "Árboles con mutación ahora"), Text = "-" })
+
+	local PvpSection = FarmTab:Section({
+		Title = L("PvP (bat)", "PvP (taco)", "PvP (bate)"),
+		Desc = L("Uses the bat like a player: walks up, faces and swings", "Usa o taco como um jogador: chega perto, mira e golpeia", "Usa el bate como un jugador: se acerca, apunta y golpea"),
+	})
+	PvpSection:Toggle({
+		Id = "auto_bat",
+		Title = L("Auto Bat", "Taco automático", "Bate automático"),
+		Desc = L("Only inside the tree zones, never while carrying a fruit", "Só nas zonas de árvores, nunca carregando fruta", "Solo en las zonas de árboles, nunca llevando fruta"),
+		Tooltip = L("Swings go through the game's own bat script (its hitbox and cooldown).", "Os golpes passam pelo script do taco do jogo (hitbox e cooldown dele).", "Los golpes usan el script del bate del juego (su hitbox y cooldown)."),
+		Default = false,
+		Callback = function(on)
+			Settings.bat = on == true
+			if not Settings.bat then
+				Pvp.target = nil
+			end
+			syncWorker()
+		end,
+	})
+	PvpSection:MultiDropdown({
+		Id = "bat_targets",
+		Title = L("Hit", "Bater em", "Golpear a"),
+		Desc = L("Attackers = whoever knocked you down (10 s)", "Quem me atacar = quem te derrubou (10 s)", "Quien me ataque = quien te derribó (10 s)"),
+		Options = { "Attackers", "Fruit carriers", "Anyone" },
+		Default = { "Attackers" },
+		Callback = function(list)
+			Settings.batTargets = list or {}
+			Pvp.target = nil
+		end,
+	})
+	PvpSection:Slider({
+		Id = "bat_range",
+		Title = L("Chase distance (studs)", "Distância de perseguição (studs)", "Distancia de persecución (studs)"),
+		Min = 8,
+		Max = 40,
+		Step = 1,
+		Default = 20,
+		Callback = function(value)
+			Settings.batRange = math.clamp(tonumber(value) or 20, 8, 40)
+		end,
+	})
+
+	local TreeSection = FarmTab:Section({ Title = L("Tree Tracker", "Rastreador de árvore", "Rastreador de árbol") })
+	UI.tree = TreeSection:Paragraph({ Title = L("Target", "Alvo", "Objetivo"), Text = "-" })
+	TreeSection:Button({
+		Title = L("Skip this tree", "Pular esta árvore", "Saltar este árbol"),
+		Callback = function()
+			if Farm.tree then
+				Farm.blacklist[Farm.tree.model] = os.clock() + 60
+				Farm.tree = nil
+				stopAutoSwing()
+			end
+		end,
+	})
+
+end
+
+-- 12.3 EGGS ------------------------------------------------------------------------------
+do
+	local EggTab = Window:Tab({
+		Id = "eggs",
+		Title = L("Eggs", "Ovos", "Huevos"),
+		Desc = L("Feed, take, place and hatch", "Alimentar, pegar, colocar e chocar", "Alimentar, tomar, colocar y eclosionar"),
+		Icon = "egg",
+	})
+	local Feed = EggTab:Section({ Title = L("Incubators", "Incubadoras", "Incubadoras") })
+	Feed:Toggle({
+		Id = "auto_feed",
+		Title = L("Auto Feed", "Alimentar automático", "Alimentar automático"),
+		Desc = L("Feeds your fruit to the incubator eggs", "Dá suas frutas aos ovos das incubadoras", "Da tus frutas a los huevos de las incubadoras"),
+		Default = false,
+		Callback = function(on)
+			Settings.feed = on == true
+			syncWorker()
+		end,
+	})
+	Feed:Slider({
+		Id = "feed_batch",
+		Title = L("Feed when fruits ≥", "Alimentar com frutas ≥", "Alimentar con frutas ≥"),
+		Desc = L("While farming, goes home only with this many fruits", "No farm, só volta para casa com essa quantidade", "En el farm, vuelve a casa solo con esta cantidad"),
+		Min = 1,
+		Max = 50,
+		Step = 1,
+		Default = 3,
+		Callback = function(value)
+			Settings.feedBatch = math.max(1, math.floor(tonumber(value) or 3))
+		end,
+	})
+	Feed:Dropdown({
+		Id = "feed_order",
+		Title = L("Incubator order", "Ordem das incubadoras", "Orden de incubadoras"),
+		Options = { "Lowest progress", "Highest progress" },
+		Default = "Lowest progress",
+		Callback = function(option)
+			Settings.feedOrder = option
+		end,
+	})
+	Feed:Dropdown({
+		Id = "fruit_order",
+		Title = L("Fruit order", "Ordem das frutas", "Orden de frutas"),
+		Options = { "Best fruit first", "Worst fruit first" },
+		Default = "Best fruit first",
+		Callback = function(option)
+			Settings.fruitOrder = option
+		end,
+	})
+	Feed:Toggle({
+		Id = "auto_take",
+		Title = L("Auto Take egg", "Pegar ovo automático", "Tomar huevo automático"),
+		Desc = L("Takes the incubator egg by the rule below", "Pega o ovo da incubadora pela regra abaixo", "Toma el huevo con la regla de abajo"),
+		Default = false,
+		Callback = function(on)
+			Settings.take = on == true
+			syncWorker()
+		end,
+	})
+	local takeOptions = { "Any egg (when full)", "Never" }
+	for _, name in G.eggNames() do
+		table.insert(takeOptions, name)
+	end
+	Feed:Dropdown({
+		Id = "take_at",
+		Title = L("Take eggs at", "Pegar ovos em", "Tomar huevos en"),
+		Desc = L("An egg name = that egg (or better) with full XP", "Nome do ovo = esse ovo (ou melhor) com XP cheio", "Nombre del huevo = ese huevo (o mejor) con XP lleno"),
+		Options = takeOptions,
+		Default = "Any egg (when full)",
+		Callback = function(option)
+			Settings.takeAt = option
+		end,
+	})
+	UI.incubators = Feed:Paragraph({ Title = L("Egg Tracker", "Rastreador de ovos", "Rastreador de huevos"), Text = "-" })
+
+	local PenSection = EggTab:Section({ Title = L("Pen", "Cercado", "Corral") })
+	PenSection:Toggle({
+		Id = "auto_place",
+		Title = L("Auto Place egg", "Colocar ovo automático", "Colocar huevo automático"),
+		Desc = L("Puts your best egg in the pen when a spot is free", "Coloca seu melhor ovo no cercado quando há vaga", "Pone tu mejor huevo en el corral si hay lugar"),
+		Default = false,
+		Callback = function(on)
+			Settings.place = on == true
+			syncWorker()
+		end,
+	})
+	PenSection:Toggle({
+		Id = "auto_hatch",
+		Title = L("Auto Hatch", "Chocar automático", "Eclosionar automático"),
+		Desc = L("HatchEgg when a pen egg is ready", "HatchEgg quando o ovo do cercado fica pronto", "HatchEgg cuando el huevo está listo"),
+		Default = false,
+		Callback = function(on)
+			Settings.hatch = on == true
+			syncClaims()
+		end,
+	})
+	PenSection:Toggle({
+		Id = "equip_best",
+		Title = L("Equip best pets", "Equipar melhores pets", "Equipar mejores mascotas"),
+		Desc = L("The pen's 'Equip best' button after each hatch", "O botão 'Equipar melhores' depois de cada choco", "El botón 'Equipar mejores' tras cada eclosión"),
+		Default = false,
+		Callback = function(on)
+			Settings.equipBest = on == true
+			syncClaims()
+		end,
+	})
+	UI.pen = PenSection:Paragraph({ Title = L("Pen eggs", "Ovos no cercado", "Huevos en el corral"), Text = "-" })
+
+	local SellSection = EggTab:Section({ Title = L("Sell pets", "Vender pets", "Vender mascotas") })
+	SellSection:Toggle({
+		Id = "auto_sell",
+		Title = L("Auto Sell pets", "Vender pets automático", "Vender mascotas automático"),
+		Desc = L("Walks to the Sell Shop and sells bag pets of the chosen rarities", "Vai à loja e vende pets da mochila das raridades escolhidas", "Va a la tienda y vende mascotas de las rarezas elegidas"),
+		Tooltip = L("Pets in the pen are never sold.", "Pets no cercado nunca são vendidos.", "Las mascotas del corral nunca se venden."),
+		Default = false,
+		Callback = function(on)
+			Settings.sell = on == true
+			syncWorker()
+		end,
+	})
+	SellSection:MultiDropdown({
+		Id = "sell_tiers",
+		Title = L("Rarities to sell", "Raridades para vender", "Rarezas para vender"),
+		Options = TIERS,
+		Default = { "Common", "Uncommon" },
+		Callback = function(list)
+			Settings.sellTiers = list or {}
+		end,
+	})
+	SellSection:Toggle({
+		Id = "keep_mutated",
+		Title = L("Keep mutated pets", "Manter pets mutados", "Mantener mascotas mutadas"),
+		Default = true,
+		Callback = function(on)
+			Settings.keepMutated = on == true
+		end,
+	})
+	SellSection:Toggle({
+		Id = "keep_giant",
+		Title = L("Keep giant pets", "Manter pets gigantes", "Mantener mascotas gigantes"),
+		Default = true,
+		Callback = function(on)
+			Settings.keepGiant = on == true
+		end,
+	})
+	SellSection:Slider({
+		Id = "sell_batch",
+		Title = L("Sell when pets ≥", "Vender com pets ≥", "Vender con mascotas ≥"),
+		Min = 1,
+		Max = 50,
+		Step = 1,
+		Default = 5,
+		Callback = function(value)
+			Settings.sellBatch = math.max(1, math.floor(tonumber(value) or 5))
+		end,
+	})
+end
+
+-- 12.4 INVENTORY ---------------------------------------------------------------------------
+do
+	local InvTab = Window:Tab({
+		Id = "inventory",
+		Title = L("Inventory", "Inventário", "Inventario"),
+		Desc = L("Fruits, eggs, pets and progress", "Frutas, ovos, pets e progresso", "Frutas, huevos, mascotas y progreso"),
+		Icon = "backpack",
+	})
+	local InvSection = InvTab:Section({ Title = L("Inventory Tracker", "Rastreador de inventário", "Rastreador de inventario") })
+	UI.inventory = InvSection:Paragraph({ Title = L("Bag", "Mochila", "Bolsa"), Text = "-" })
+	local ProgSection = InvTab:Section({ Title = L("Progress Tracker", "Rastreador de progresso", "Rastreador de progreso") })
+	UI.progress = ProgSection:Paragraph({ Title = L("Progress", "Progresso", "Progreso"), Text = "-" })
+end
+
+-- 12.5 UPGRADES ----------------------------------------------------------------------------
+do
+	local UpTab = Window:Tab({
+		Id = "upgrades",
+		Title = L("Upgrades", "Upgrades", "Mejoras"),
+		Desc = L("Incubators, pen, training and axes", "Incubadoras, cercado, treino e machados", "Incubadoras, corral, entrenamiento y hachas"),
+		Icon = "trending-up",
+	})
+	local Up = UpTab:Section({ Title = L("Auto Upgrade", "Upgrade automático", "Mejora automática") })
+	Up:Toggle({
+		Id = "auto_upgrade",
+		Title = L("Auto Upgrade", "Upgrade automático", "Mejora automática"),
+		Desc = L("Cheapest wanted upgrade, only when your cash covers it", "O upgrade mais barato escolhido, só com dinheiro suficiente", "La mejora más barata elegida, solo con dinero suficiente"),
+		Default = false,
+		Callback = function(on)
+			Settings.upgrade = on == true
+			if not Settings.upgrade then
+				Base.walkSign = nil
+			end
+			syncClaims()
+			syncWorker()
+		end,
+	})
+	Up:MultiDropdown({
+		Id = "upgrade_kinds",
+		Title = L("Upgrade", "Melhorar", "Mejorar"),
+		Options = { "Training", "Incubators", "Unlock incubators", "Pen" },
+		Default = { "Training", "Incubators", "Unlock incubators", "Pen" },
+		Callback = function(list)
+			Settings.upgradeKinds = list or {}
+		end,
+	})
+	Up:InputBox({
+		Id = "keep_cash",
+		Title = L("Keep cash", "Manter dinheiro", "Guardar dinero"),
+		Desc = L("Never spend below this amount (number)", "Nunca gastar abaixo deste valor (número)", "Nunca gastar por debajo de este valor (número)"),
+		Placeholder = L("0", "0", "0"),
+		MaxLength = 30,
+		Default = "",
+		Callback = function(text)
+			Settings.keepCash = tonumber(text) or 0
+		end,
+	})
+	UI.upgrades = Up:Paragraph({ Title = L("Signs", "Placas", "Carteles"), Text = "-" })
+
+	local MountSection = UpTab:Section({ Title = L("Mounts", "Montarias", "Monturas") })
+	MountSection:Toggle({
+		Id = "mount_buy",
+		Title = L("Auto buy better mount", "Comprar montaria melhor", "Comprar mejor montura"),
+		Desc = L("Walks to the Mount Shop when it sells a better mount your cash covers", "Vai à loja quando ela vende uma montaria melhor que seu dinheiro cobre", "Va a la tienda cuando vende una montura mejor que tu dinero cubre"),
+		Tooltip = L("Respects 'Keep cash'. The shop changes every 5 minutes.", "Respeita 'Manter dinheiro'. A loja muda a cada 5 minutos.", "Respeta 'Guardar dinero'. La tienda cambia cada 5 minutos."),
+		Default = false,
+		Callback = function(on)
+			Settings.mountBuy = on == true
+			syncWorker()
+		end,
+	})
+	MountSection:Toggle({
+		Id = "mount_equip",
+		Title = L("Auto ride best mount", "Montar a melhor montaria", "Montar la mejor montura"),
+		Desc = L("Equips the owned mount with the highest bonus", "Equipa a montaria com o maior bônus", "Equipa la montura con el mayor bono"),
+		Default = false,
+		Callback = function(on)
+			Settings.mountEquip = on == true
+			syncClaims()
+		end,
+	})
+	UI.mounts = MountSection:Paragraph({ Title = L("Mount Tracker", "Rastreador de montarias", "Rastreador de monturas"), Text = "-" })
+
+	local TrailSection = UpTab:Section({ Title = L("Trails", "Rastros", "Estelas") })
+	TrailSection:Toggle({
+		Id = "auto_trail",
+		Title = L("Auto buy and wear best trail", "Comprar e usar o melhor rastro", "Comprar y usar la mejor estela"),
+		Desc = L("Walks to the Trail Shop; trails raise training Force and speed", "Vai até a loja de rastros; eles aumentam a Força do treino e a velocidade", "Va a la tienda de estelas; aumentan la Fuerza y la velocidad"),
+		Tooltip = L("Only with cash, never Robux. Respects 'Keep cash'.", "Só com dinheiro do jogo, nunca Robux. Respeita 'Manter dinheiro'.", "Solo con dinero del juego, nunca Robux. Respeta 'Guardar dinero'."),
+		Default = false,
+		Callback = function(on)
+			Settings.trail = on == true
+			syncWorker()
+		end,
+	})
+
+	local AxeSection = UpTab:Section({ Title = L("Axe and training", "Machado e treino", "Hacha y entrenamiento") })
+	AxeSection:Toggle({
+		Id = "auto_axe",
+		Title = L("Auto buy next axe", "Comprar próximo machado", "Comprar la siguiente hacha"),
+		Desc = L("With Time Points (₱): walks to the Axe Shop and buys there", "Com Pontos de tempo (₱): vai até a loja de machados e compra lá", "Con Puntos de tiempo (₱): va a la tienda de hachas y compra allí"),
+		Default = false,
+		Callback = function(on)
+			Settings.axe = on == true
+			syncWorker()
+		end,
+	})
+	AxeSection:Toggle({
+		Id = "auto_train",
+		Title = L("Auto Train", "Treinar automático", "Entrenar automático"),
+		Desc = L("Stands on your training pad swinging the axe (more Force)", "Fica no treino golpeando com o machado (mais Força)", "Se queda en el entrenamiento con el hacha (más Fuerza)"),
+		Default = false,
+		Callback = function(on)
+			Settings.train = on == true
+			syncWorker()
+		end,
+	})
+	AxeSection:Dropdown({
+		Id = "train_mode",
+		Title = L("Train when", "Treinar quando", "Entrenar cuando"),
+		Desc = L("When idle = while the farm waits (curtain, no tree)", "Quando parado = enquanto o farm espera (cortina, sem árvore)", "Cuando inactivo = mientras el farm espera"),
+		Options = { "When idle", "Always (no farm)" },
+		Default = "When idle",
+		Callback = function(option)
+			Settings.trainMode = option
+		end,
+	})
+end
+
+-- 12.6 SETTINGS ----------------------------------------------------------------------------
+do
+	local SetTab = Window:Tab({
+		Id = "settings_game",
+		Title = L("Settings", "Configurações", "Ajustes"),
+		Desc = L("Speed, movement and diagnostics", "Velocidade, movimento e diagnóstico", "Velocidad, movimiento y diagnóstico"),
+		Icon = "settings",
+	})
+	local General = SetTab:Section({ Title = L("General", "Geral", "General") })
+	General:Slider({
+		Id = "tick",
+		Title = L("Worker speed (seconds)", "Velocidade do worker (segundos)", "Velocidad del worker (segundos)"),
+		Desc = L("Lower = reacts faster, more CPU", "Menor = reage mais rápido, mais CPU", "Menor = reacciona más rápido, más CPU"),
+		Min = 0.1,
+		Max = 1,
+		Step = 0.05,
+		Default = 0.15,
+		Callback = function(value)
+			Settings.tick = math.clamp(tonumber(value) or 0.15, 0.1, 1)
+		end,
+	})
+
+	local Diag = SetTab:Section({ Title = L("Diagnostics", "Diagnóstico", "Diagnóstico") })
+	UI.diag = Diag:Paragraph({ Title = L("Last actions", "Últimas ações", "Últimas acciones"), Text = "-" })
+	Diag:Button({
+		Title = L("Copy report", "Copiar relatório", "Copiar informe"),
+		Desc = L("Send it with your feedback", "Envie junto com seu feedback", "Envíalo con tu comentario"),
+		Callback = function()
+			local report = Text.report()
+			local copy = env.setclipboard or env.toclipboard
+			if type(copy) == "function" and pcall(copy, report) then
+				toast(L("Report copied", "Relatório copiado", "Informe copiado"), "success")
+			else
+				print(report)
+				toast(L("Clipboard not available: report printed in the console", "Área de transferência indisponível: relatório no console", "Portapapeles no disponible: informe en la consola"), "warning")
+			end
+		end,
+	})
+end
+
+-- =====================================================================================
+-- 13. UI REFRESH + UNLOAD
+-- =====================================================================================
+
+local function refreshUI()
+	if Stats.startCash == nil and LocalPlayer:FindFirstChild("Wallet") then
+		Stats.startCash = G.cash()
+	end
+	local function set(element, builder)
+		if element then
+			local ok, value = pcall(builder)
+			element:Set(ok and value or ("error: " .. tostring(value)))
+		end
+	end
+	set(UI.status, Text.status)
+	set(UI.session, Text.session)
+	set(UI.tree, Text.tree)
+	set(UI.mutants, Text.mutants)
+	set(UI.loose, Text.loose)
+	set(UI.zones, Text.zones)
+	set(UI.incubators, Text.incubators)
+	set(UI.pen, Text.pen)
+	set(UI.inventory, Text.inventory)
+	set(UI.progress, Text.progress)
+	set(UI.upgrades, Text.upgrades)
+	set(UI.mounts, Text.mounts)
+	set(UI.diag, function()
+		return #G.log > 0 and table.concat(G.log, "\n", 1, math.min(#G.log, 8)) or "-"
+	end)
+end
+
+Loops.start("ui", 1, refreshUI)
+
+task.spawn(function()
+	while isAlive() do
+		task.wait(1)
+	end
+	Loops.stopAll()
+	stopAutoSwing()
+	Mover.stop()
+	for _, connection in connections do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(connections)
+end)
+
+toast(Lx(L("Script loaded! v", "Script carregado! v", "¡Script cargado! v"), VERSION), "success")
+
+end, debug.traceback)
+if not MAIN_OK then
+	notify("Script error at start: " .. tostring(MAIN_ERROR))
+	pcall(function()
+		Library:Unload()
+	end)
+end
